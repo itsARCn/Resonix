@@ -74,6 +74,155 @@ impl Lyrics {
     }
 }
 
+/// How finely a provider's lyrics are timed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+pub enum SyncKind {
+    Syllable,
+    Word,
+    Line,
+    Unsynced,
+}
+
+impl SyncKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncKind::Syllable => "Syllable synced",
+            SyncKind::Word => "Word synced",
+            SyncKind::Line => "Line synced",
+            SyncKind::Unsynced => "Not synced",
+        }
+    }
+}
+
+/// Lyrics providers selectable in the Now Playing menu.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum LyricsProvider {
+    BetterLyrics,
+    Unison,
+    BiniLyrics,
+    Lrclib,
+    YouTubeMusic,
+}
+
+impl LyricsProvider {
+    pub const ALL: [LyricsProvider; 5] = [
+        LyricsProvider::BetterLyrics,
+        LyricsProvider::Unison,
+        LyricsProvider::BiniLyrics,
+        LyricsProvider::Lrclib,
+        LyricsProvider::YouTubeMusic,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LyricsProvider::BetterLyrics => "Better Lyrics",
+            LyricsProvider::Unison => "Unison",
+            LyricsProvider::BiniLyrics => "BiniLyrics",
+            LyricsProvider::Lrclib => "LRCLib",
+            LyricsProvider::YouTubeMusic => "YouTube Music",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyllablePart {
+    pub start_ms: u32,
+    pub dur_ms: u32,
+    pub text: String,
+    #[serde(default)]
+    pub bg: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RichLine {
+    pub at_ms: Option<u32>,
+    #[serde(default)]
+    pub dur_ms: u32,
+    pub text: String,
+    #[serde(default)]
+    pub parts: Vec<SyllablePart>,
+    #[serde(default)]
+    pub instrumental: bool,
+    #[serde(default)]
+    pub translation: Option<String>,
+    #[serde(default)]
+    pub romanization: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricsSource {
+    pub provider: LyricsProvider,
+    pub sync: SyncKind,
+    #[serde(default)]
+    pub language: Option<String>,
+    pub lines: Vec<RichLine>,
+}
+
+impl LyricsSource {
+    pub fn to_legacy_lyrics(&self) -> Lyrics {
+        let synced = self.sync != SyncKind::Unsynced;
+        let lines = self
+            .lines
+            .iter()
+            .map(|l| Line {
+                at_ms: if synced { l.at_ms } else { None },
+                text: if l.instrumental {
+                    "\u{266a}".to_string()
+                } else {
+                    l.text.clone()
+                },
+            })
+            .collect();
+        Lyrics {
+            lines,
+            synced,
+            instrumental: false,
+        }
+    }
+
+    pub fn from_legacy(provider: LyricsProvider, lyrics: &Lyrics) -> Option<Self> {
+        if lyrics.instrumental || lyrics.lines.is_empty() {
+            return None;
+        }
+        let sync = if lyrics.synced {
+            SyncKind::Line
+        } else {
+            SyncKind::Unsynced
+        };
+        let mut lines: Vec<RichLine> = lyrics
+            .lines
+            .iter()
+            .map(|l| RichLine {
+                at_ms: l.at_ms,
+                dur_ms: 0,
+                text: l.text.clone(),
+                parts: Vec::new(),
+                instrumental: l.text.trim() == "\u{266a}",
+                translation: None,
+                romanization: None,
+            })
+            .collect();
+        fill_line_durations(&mut lines);
+        Some(Self {
+            provider,
+            sync,
+            language: None,
+            lines,
+        })
+    }
+
+    pub fn active_line(&self, position_ms: i64) -> Option<usize> {
+        if self.sync == SyncKind::Unsynced || position_ms < 0 {
+            return None;
+        }
+        let pos = position_ms as u64;
+        let started = self
+            .lines
+            .partition_point(|line| line.at_ms.is_some_and(|at| u64::from(at) <= pos));
+        started.checked_sub(1)
+    }
+}
+
 /// Parses Spotify's `color-lyrics` response.
 pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
     let lyrics = json.get("lyrics")?;
@@ -1088,4 +1237,803 @@ mod tests {
         let nothing = Record::default();
         assert!(nothing.lyrics().is_none());
     }
+
+    #[test]
+    fn ttml_parses_syllables_translations_and_transliterations() {
+        let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="ja"><head><metadata><iTunesMetadata><translations><translation xml:lang="en"><text for="L1">Hello world</text></translation></translations><transliterations><transliteration xml:lang="ja-Latn"><text for="L1">kon nichiwa</text></transliteration></transliterations></iTunesMetadata></metadata></head><body dur="12.0"><div>
+<p begin="1.0" end="3.0" itunes:key="L1"><span begin="1.0" end="1.5">When </span><span begin="1.5" end="2.5">you're</span><span ttm:role="x-bg"><span begin="2.5" end="3.0">(oh)</span></span></p>
+<p begin="4.0" end="5.0" itunes:key="L2">Line two</p></div></body></tt>"#;
+        let src = parse_ttml_source(LyricsProvider::BetterLyrics, xml).expect("ttml");
+        assert_eq!(src.sync, SyncKind::Syllable);
+        assert_eq!(src.language.as_deref(), Some("ja"));
+        assert_eq!(src.lines.len(), 2);
+        assert_eq!(src.lines[0].parts.len(), 3);
+        assert_eq!(src.lines[0].parts[0].start_ms, 1000);
+        assert_eq!(src.lines[0].parts[0].dur_ms, 500);
+        assert!(src.lines[0].parts[2].bg);
+        assert_eq!(src.lines[0].translation.as_deref(), Some("Hello world"));
+        assert_eq!(src.lines[0].romanization.as_deref(), Some("kon nichiwa"));
+        assert_eq!(src.lines[1].text, "Line two");
+    }
+
+    #[test]
+    fn parse_sse_extracts_better_lyrics_and_binilyrics_and_lrclib() {
+        let sse = concat!(
+            "event: metadata\n",
+            "data: {\"duration\":120,\"song\":\"Song\",\"artist\":\"Artist\"}\n\n",
+            "event: lyrics\n",
+            "data: {\"provider\":\"golyrics\",\"results\":{\"lyrics\":{\"ttml\":\"<tt><body dur=\\\"10.0\\\"><div><p begin=\\\"1.0\\\" end=\\\"2.0\\\"><span begin=\\\"1.0\\\" end=\\\"1.5\\\">Hi </span><span begin=\\\"1.5\\\" end=\\\"2.0\\\">all</span></p></div></body></tt>\"}}}\n\n",
+            "event: lyrics\n",
+            "data: {\"provider\":\"lrclib\",\"results\":{\"synced\":\"[00:01.00] Hi all\"}}\n\n",
+            "event: done\n",
+            "data: {}\n\n",
+        );
+        let parsed = parse_better_lyrics_sse(sse);
+        assert!(parsed.iter().any(|s| s.provider == LyricsProvider::BetterLyrics && s.sync == SyncKind::Syllable));
+        assert!(
+            parsed
+                .iter()
+                .any(|s| s.provider == LyricsProvider::Lrclib && s.sync == SyncKind::Line)
+        );
+    }
+}
+
+// ---- Multi-provider & TTML / Translation helpers ----------------------------
+
+const BETTER_LYRICS_PROXY: &str = "https://ytm-rs-lyrics.grapedjuice.workers.dev/v2/lyrics";
+const UNISON_LYRICS_URL: &str = "https://unison.betterlyrics.org/lyrics";
+const UNISON_TRANSLATE_URL: &str = "https://unison.betterlyrics.org/translate";
+const GOOGLE_TRANSLATE_ENDPOINTS: [(&str, &str); 2] = [
+    ("https://translate.googleapis.com/translate_a/single", "gtx"),
+    (
+        "https://clients5.google.com/translate_a/single",
+        "dict-chrome-ex",
+    ),
+];
+const TRANSLATE_SEP: &str = "\n\n;\n\n";
+
+#[derive(Serialize, Deserialize)]
+struct CachedSources {
+    sources: Vec<LyricsSource>,
+}
+
+/// Fetches all available lyrics providers for a track (Better Lyrics, BiniLyrics,
+/// Unison, LRCLib, YouTube Music), sorted best sync first and cached on disk.
+pub async fn fetch_all_sources(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+    video_id: Option<&str>,
+    youtube_plain: Option<String>,
+) -> Vec<LyricsSource> {
+    let key = format!("{}|{}", video_id.unwrap_or(""), cache_key(query));
+    let cache_hash: String = Sha1::digest(key.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cache_path = cache_dir
+        .join("sources_v2")
+        .join(format!("{cache_hash}.json"));
+    if let Ok(modified) = std::fs::metadata(&cache_path).and_then(|m| m.modified())
+        && modified.elapsed().unwrap_or(CACHE_LIFETIME) < CACHE_LIFETIME
+        && let Ok(text) = std::fs::read_to_string(&cache_path)
+        && let Ok(cached) = serde_json::from_str::<CachedSources>(&text)
+        && !cached.sources.is_empty()
+    {
+        return cached.sources;
+    }
+
+    let (sse_res, unison_res, lrc_res) = tokio::join!(
+        fetch_better_lyrics_sse(http, query, video_id),
+        fetch_unison_lyrics(http, query, video_id),
+        fetch_from(http, API, cache_dir, query),
+    );
+
+    let mut sources: Vec<LyricsSource> = Vec::new();
+    if let Ok(list) = sse_res {
+        for s in list {
+            push_best_provider(&mut sources, s);
+        }
+    }
+    if let Ok(Some(unison)) = unison_res {
+        push_best_provider(&mut sources, unison);
+    }
+    if !sources.iter().any(|s| s.provider == LyricsProvider::Lrclib)
+        && let Ok(Some(lrc)) = lrc_res
+        && let Some(src) = LyricsSource::from_legacy(LyricsProvider::Lrclib, &lrc)
+    {
+        push_best_provider(&mut sources, src);
+    }
+    if let Some(yt_text) = youtube_plain
+        && !yt_text.trim().is_empty()
+    {
+        let lines: Vec<RichLine> = yt_text
+            .trim()
+            .lines()
+            .map(|l| RichLine {
+                at_ms: None,
+                dur_ms: 0,
+                text: l.trim_end().to_string(),
+                parts: Vec::new(),
+                instrumental: false,
+                translation: None,
+                romanization: None,
+            })
+            .collect();
+        if !lines.is_empty() {
+            push_best_provider(
+                &mut sources,
+                LyricsSource {
+                    provider: LyricsProvider::YouTubeMusic,
+                    sync: SyncKind::Unsynced,
+                    language: None,
+                    lines,
+                },
+            );
+        }
+    }
+
+    sources.sort_by_key(|s| {
+        let p_idx = LyricsProvider::ALL
+            .iter()
+            .position(|&p| p == s.provider)
+            .unwrap_or(99);
+        (s.sync, p_idx)
+    });
+
+    if !sources.is_empty() {
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&CachedSources {
+            sources: sources.clone(),
+        }) {
+            let _ = std::fs::write(&cache_path, json);
+        }
+    }
+    sources
+}
+
+fn push_best_provider(list: &mut Vec<LyricsSource>, candidate: LyricsSource) {
+    if candidate.lines.is_empty() {
+        return;
+    }
+    if let Some(existing) = list.iter_mut().find(|s| s.provider == candidate.provider) {
+        if candidate.sync < existing.sync
+            || (candidate.sync == existing.sync && candidate.lines.len() > existing.lines.len())
+        {
+            *existing = candidate;
+        }
+    } else {
+        list.push(candidate);
+    }
+}
+
+async fn fetch_better_lyrics_sse(
+    http: &reqwest::Client,
+    query: &Query,
+    video_id: Option<&str>,
+) -> Result<Vec<LyricsSource>> {
+    let Some(vid) = video_id.filter(|v| !v.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut form: Vec<(&str, String)> = vec![("videoId", vid.to_string())];
+    let title = clean_title(&query.title);
+    let artist = clean_artist(&query.artist);
+    if !title.is_empty() {
+        form.push(("song", title));
+    }
+    if !artist.is_empty() {
+        form.push(("artist", artist));
+    }
+    if query.duration_ms > 0 {
+        form.push(("duration", (query.duration_ms / 1000).to_string()));
+    }
+    if !query.album.trim().is_empty() {
+        form.push(("album", query.album.trim().to_string()));
+    }
+    form.push(("alwaysFetchMetadata", "false".to_string()));
+
+    let resp = http
+        .post(BETTER_LYRICS_PROXY)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("Resonix/", env!("CARGO_PKG_VERSION")),
+        )
+        .form(&form)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let body = resp.text().await?;
+    Ok(parse_better_lyrics_sse(&body))
+}
+
+fn parse_better_lyrics_sse(body: &str) -> Vec<LyricsSource> {
+    let mut out = Vec::new();
+    for block in body.split("\n\n").flat_map(|b| b.split("\r\n\r\n")) {
+        let mut data = String::new();
+        for line in block.lines() {
+            if let Some(d) = line.strip_prefix("data:") {
+                data.push_str(d.trim());
+            }
+        }
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let r = &v["results"];
+        match v["provider"].as_str().unwrap_or_default() {
+            "golyrics" => {
+                let ttml = r["lyrics"]
+                    .as_str()
+                    .map(|raw| {
+                        serde_json::from_str::<serde_json::Value>(raw)
+                            .ok()
+                            .and_then(|j| j["ttml"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| raw.to_string())
+                    })
+                    .or_else(|| r["lyrics"]["ttml"].as_str().map(str::to_owned));
+                if let Some(xml) = ttml
+                    && let Some(src) = parse_ttml_source(LyricsProvider::BetterLyrics, &xml)
+                {
+                    push_best_provider(&mut out, src);
+                }
+            }
+            "binimum" => {
+                if let Some(raw) = r["lyrics"].as_str()
+                    && let Some(mut src) = parse_ttml_source(LyricsProvider::BiniLyrics, raw)
+                {
+                    if r["timingType"].as_str() == Some("line") && src.sync == SyncKind::Syllable {
+                        src.sync = SyncKind::Line;
+                    }
+                    push_best_provider(&mut out, src);
+                }
+            }
+            "lrclib" => {
+                if let Some(t) = r["synced"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let parsed = parse_lrc(t);
+                    if !parsed.is_empty() {
+                        let legacy = Lyrics {
+                            lines: parsed,
+                            synced: true,
+                            instrumental: false,
+                        };
+                        if let Some(src) =
+                            LyricsSource::from_legacy(LyricsProvider::Lrclib, &legacy)
+                        {
+                            push_best_provider(&mut out, src);
+                        }
+                    }
+                } else if let Some(t) = r["plain"].as_str().filter(|s| !s.trim().is_empty())
+                    && let Some(legacy) = from_text(t)
+                    && let Some(src) = LyricsSource::from_legacy(LyricsProvider::Lrclib, &legacy)
+                {
+                    push_best_provider(&mut out, src);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+async fn fetch_unison_lyrics(
+    http: &reqwest::Client,
+    query: &Query,
+    video_id: Option<&str>,
+) -> Result<Option<LyricsSource>> {
+    let Some(vid) = video_id.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let mut params = vec![
+        ("v", vid.to_string()),
+        ("song", clean_title(&query.title)),
+        ("artist", clean_artist(&query.artist)),
+        ("duration", (query.duration_ms / 1000).to_string()),
+    ];
+    if !query.album.trim().is_empty() {
+        params.push(("album", query.album.trim().to_string()));
+    }
+    let resp = http
+        .get(UNISON_LYRICS_URL)
+        .query(&params)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let v: serde_json::Value = resp.json().await?;
+    let data = &v["data"];
+    let (Some(format), Some(text)) = (data["format"].as_str(), data["lyrics"].as_str()) else {
+        return Ok(None);
+    };
+    let parsed = match format {
+        "ttml" => parse_ttml_source(LyricsProvider::Unison, text),
+        "lrc" => {
+            from_text(text).and_then(|l| LyricsSource::from_legacy(LyricsProvider::Unison, &l))
+        }
+        "plain" => from_text(text).and_then(|mut l| {
+            l.synced = false;
+            LyricsSource::from_legacy(LyricsProvider::Unison, &l)
+        }),
+        _ => None,
+    };
+    Ok(parsed)
+}
+
+pub fn parse_ttml_source(provider: LyricsProvider, raw: &str) -> Option<LyricsSource> {
+    let src = raw.replace("\\\"", "\"");
+    let language =
+        find_tag_attr(&src, "tt", "lang").or_else(|| find_tag_attr(&src, "body", "lang"));
+    let translations = parse_itunes_extras(&src, "translations", "translation");
+    let transliterations = parse_itunes_extras(&src, "transliterations", "transliteration");
+
+    let mut lines = Vec::new();
+    let mut any_syllables = false;
+    let mut rest = src.as_str();
+    while let Some(p_start) = find_open_tag(rest, "p") {
+        let after_lt = &rest[p_start..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let attrs = &after_lt[..gt];
+        let body_start = &after_lt[gt + 1..];
+        let Some(p_end) = find_close_tag(body_start, "p") else {
+            break;
+        };
+        let inner = &body_start[..p_end];
+        rest = &body_start[p_end..];
+
+        let Some(begin_str) = extract_attr(attrs, "begin") else {
+            continue;
+        };
+        let start_ms = parse_ttml_time(begin_str);
+        let end_ms = extract_attr(attrs, "end").map_or(start_ms, parse_ttml_time);
+        let key = extract_attr(attrs, "key");
+
+        let (parts, text) = parse_p_inner(inner);
+        let trimmed = text.trim();
+        let placeholder_only = !trimmed.is_empty()
+            && trimmed.chars().all(|c| {
+                matches!(c, '.' | '·' | '•' | '-' | '_' | '~' | '*' | '\u{2026}')
+                    || c.is_whitespace()
+            });
+        if trimmed.is_empty() || placeholder_only {
+            if end_ms.saturating_sub(start_ms) >= 3_500 {
+                lines.push(RichLine {
+                    at_ms: Some(start_ms),
+                    dur_ms: end_ms.saturating_sub(start_ms),
+                    text: String::new(),
+                    parts: Vec::new(),
+                    instrumental: true,
+                    translation: None,
+                    romanization: None,
+                });
+            }
+            continue;
+        }
+        let has_parts = parts.iter().any(|p| p.dur_ms > 0);
+        any_syllables |= has_parts;
+        let translation = key.and_then(|k| translations.get(k).cloned());
+        let romanization = key.and_then(|k| transliterations.get(k).cloned());
+
+        lines.push(RichLine {
+            at_ms: Some(start_ms),
+            dur_ms: end_ms.saturating_sub(start_ms),
+            text: text.trim().to_string(),
+            parts: if has_parts { parts } else { Vec::new() },
+            instrumental: false,
+            translation,
+            romanization,
+        });
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    fill_line_durations(&mut lines);
+    Some(LyricsSource {
+        provider,
+        sync: if any_syllables {
+            SyncKind::Syllable
+        } else {
+            SyncKind::Line
+        },
+        language,
+        lines,
+    })
+}
+
+fn fill_line_durations(lines: &mut [RichLine]) {
+    for i in 0..lines.len() {
+        if lines[i].dur_ms == 0
+            && let Some(start) = lines[i].at_ms
+        {
+            let next = lines
+                .get(i + 1)
+                .and_then(|n| n.at_ms)
+                .unwrap_or(start + 4000);
+            lines[i].dur_ms = next.saturating_sub(start).clamp(500, 12_000);
+        }
+    }
+}
+
+fn parse_p_inner(inner: &str) -> (Vec<SyllablePart>, String) {
+    let mut parts = Vec::new();
+    let mut full_text = String::new();
+    let mut bg_depth = 0usize;
+    let mut span_stack: Vec<(Option<(u32, u32)>, bool)> = Vec::new();
+    let mut i = 0;
+    let bytes = inner.as_bytes();
+
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(rel_end) = inner[i..].find('>')
+        {
+            let tag_str = &inner[i + 1..i + rel_end];
+            let trimmed = tag_str.trim();
+            if let Some(close_name) = trimmed.strip_prefix('/') {
+                if local_tag_name(close_name) == "span"
+                    && let Some((_, was_bg)) = span_stack.pop()
+                    && was_bg
+                {
+                    bg_depth = bg_depth.saturating_sub(1);
+                }
+            } else {
+                let name = local_tag_name(trimmed.split_whitespace().next().unwrap_or(""));
+                let self_closing = trimmed.ends_with('/');
+                if name == "span" && !self_closing {
+                    let is_bg = extract_attr(trimmed, "role") == Some("x-bg");
+                    if is_bg {
+                        bg_depth += 1;
+                    }
+                    let timing = extract_attr(trimmed, "begin").map(|b| {
+                        let start = parse_ttml_time(b);
+                        let end = extract_attr(trimmed, "end").map_or(start, parse_ttml_time);
+                        (start, end.saturating_sub(start))
+                    });
+                    span_stack.push((timing, is_bg));
+                } else if name == "br" {
+                    full_text.push(' ');
+                }
+            }
+            i += rel_end + 1;
+            continue;
+        }
+        let next_tag = inner[i..].find('<').map_or(inner.len(), |n| i + n);
+        let raw_seg = &inner[i..next_tag];
+        i = next_tag;
+        let decoded = unescape_xml(raw_seg);
+        let cleaned = if decoded.contains('\n') || decoded.contains('\r') {
+            if decoded.trim().is_empty() {
+                " ".to_string()
+            } else {
+                decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+            }
+        } else {
+            decoded
+        };
+        if cleaned.is_empty() {
+            continue;
+        }
+        full_text.push_str(&cleaned);
+        if let Some((Some((start_ms, dur_ms)), _)) = span_stack.last().copied() {
+            parts.push(SyllablePart {
+                start_ms,
+                dur_ms,
+                text: cleaned,
+                bg: bg_depth > 0,
+            });
+        } else if let Some(prev) = parts.last_mut()
+            && cleaned.trim().is_empty()
+        {
+            prev.text.push_str(&cleaned);
+        }
+    }
+    (parts, full_text)
+}
+
+fn parse_itunes_extras(
+    src: &str,
+    container_tag: &str,
+    item_tag: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(c_start) = find_open_tag(src, container_tag) else {
+        return map;
+    };
+    let slice = &src[c_start..];
+    let Some(c_end) = find_close_tag(slice, container_tag) else {
+        return map;
+    };
+    let mut area = &slice[..c_end];
+    while let Some(i_start) = find_open_tag(area, item_tag) {
+        let item_area = &area[i_start..];
+        let Some(i_end) = find_close_tag(item_area, item_tag) else {
+            break;
+        };
+        let block = &item_area[..i_end];
+        area = &item_area[i_end..];
+        let mut t_rest = block;
+        while let Some(t_start) = find_open_tag(t_rest, "text") {
+            let t_slice = &t_rest[t_start..];
+            let Some(gt) = t_slice.find('>') else {
+                break;
+            };
+            let t_attrs = &t_slice[..gt];
+            let after_gt = &t_slice[gt + 1..];
+            let Some(t_end) = find_close_tag(after_gt, "text") else {
+                break;
+            };
+            if let Some(key) = extract_attr(t_attrs, "for") {
+                let plain = strip_xml_tags(&after_gt[..t_end]);
+                if !plain.is_empty() {
+                    map.entry(key.to_string()).or_insert(plain);
+                }
+            }
+            t_rest = &after_gt[t_end..];
+        }
+    }
+    map
+}
+
+fn find_open_tag(src: &str, tag: &str) -> Option<usize> {
+    let mut idx = 0;
+    while let Some(pos) = src[idx..].find('<') {
+        let abs = idx + pos;
+        let rest = &src[abs + 1..];
+        if !rest.starts_with('/') && !rest.starts_with('?') && !rest.starts_with('!') {
+            let name_token = rest
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+                .unwrap_or("");
+            if local_tag_name(name_token) == tag {
+                return Some(abs);
+            }
+        }
+        idx = abs + 1;
+    }
+    None
+}
+
+fn find_close_tag(src: &str, tag: &str) -> Option<usize> {
+    let mut idx = 0;
+    while let Some(pos) = src[idx..].find("</") {
+        let abs = idx + pos;
+        let rest = &src[abs + 2..];
+        let name_token = rest
+            .split(|c: char| c.is_whitespace() || c == '>')
+            .next()
+            .unwrap_or("");
+        if local_tag_name(name_token) == tag {
+            return Some(abs);
+        }
+        idx = abs + 2;
+    }
+    None
+}
+
+fn find_tag_attr(src: &str, tag: &str, attr_name: &str) -> Option<String> {
+    let start = find_open_tag(src, tag)?;
+    let end = src[start..].find('>')?;
+    extract_attr(&src[start..start + end], attr_name).map(str::to_string)
+}
+
+fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    while let Some(eq) = rest.find('=') {
+        let before = rest[..eq].trim_end();
+        let attr_token = before
+            .rsplit(|c: char| c.is_whitespace() || c == '<')
+            .next()
+            .unwrap_or("");
+        let after_eq = rest[eq + 1..].trim_start();
+        if let Some(quote) = after_eq.chars().next().filter(|&q| q == '"' || q == '\'') {
+            let val_start = &after_eq[1..];
+            if let Some(close) = val_start.find(quote) {
+                let val = &val_start[..close];
+                if local_tag_name(attr_token) == name {
+                    return Some(val);
+                }
+                rest = &val_start[close + 1..];
+                continue;
+            }
+        }
+        rest = after_eq;
+    }
+    None
+}
+
+fn local_tag_name(s: &str) -> &str {
+    s.rsplit(':').next().unwrap_or(s).trim()
+}
+
+fn strip_xml_tags(raw: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_xml(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+}
+
+fn parse_ttml_time(raw: &str) -> u32 {
+    let t = raw.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    if let Some(ms) = t.strip_suffix("ms") {
+        return ms.trim().parse::<f64>().unwrap_or(0.0).max(0.0) as u32;
+    }
+    if let Some(secs) = t.strip_suffix('s') {
+        return (secs.trim().parse::<f64>().unwrap_or(0.0) * 1000.0).max(0.0) as u32;
+    }
+    let parts: Vec<&str> = t.split(':').collect();
+    let secs = match parts.as_slice() {
+        [s] => s.parse::<f64>().unwrap_or(0.0),
+        [m, s] => m.parse::<f64>().unwrap_or(0.0) * 60.0 + s.parse::<f64>().unwrap_or(0.0),
+        [h, m, s] => {
+            h.parse::<f64>().unwrap_or(0.0) * 3600.0
+                + m.parse::<f64>().unwrap_or(0.0) * 60.0
+                + s.parse::<f64>().unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+    (secs * 1000.0).max(0.0) as u32
+}
+
+/// Fetches translation and/or romanization strings aligned with `lines`.
+pub async fn fetch_line_extras(
+    http: &reqwest::Client,
+    lines: &[String],
+    target_lang: &str,
+    want_trans: bool,
+    want_roman: bool,
+) -> (Vec<Option<String>>, Vec<Option<String>>) {
+    let n = lines.len();
+    let mut trans = vec![None; n];
+    let mut roman = vec![None; n];
+    if n == 0 || (!want_trans && !want_roman) {
+        return (trans, roman);
+    }
+
+    let mut uniq: Vec<String> = Vec::new();
+    let mut idx_map: Vec<Option<usize>> = Vec::with_capacity(n);
+    for l in lines {
+        let trimmed = l.trim();
+        if trimmed.is_empty() || trimmed == "\u{266a}" {
+            idx_map.push(None);
+        } else if let Some(pos) = uniq.iter().position(|u| u == trimmed) {
+            idx_map.push(Some(pos));
+        } else {
+            idx_map.push(Some(uniq.len()));
+            uniq.push(trimmed.to_string());
+        }
+    }
+    if uniq.is_empty() {
+        return (trans, roman);
+    }
+
+    let mut uniq_trans: Vec<Option<String>> = vec![None; uniq.len()];
+    let mut uniq_roman: Vec<Option<String>> = vec![None; uniq.len()];
+
+    if let Ok(resp) = http
+        .post(UNISON_TRANSLATE_URL)
+        .json(&serde_json::json!({ "lines": uniq, "target": target_lang }))
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<serde_json::Value>().await
+        && let Some(arr) = v["results"].as_array().or_else(|| v["data"].as_array())
+    {
+        for (i, row) in arr.iter().enumerate().take(uniq.len()) {
+            if want_trans
+                && let Some(t) = row["translation"].as_str().map(str::trim)
+                && !t.is_empty()
+                && !t.eq_ignore_ascii_case(&uniq[i])
+            {
+                uniq_trans[i] = Some(t.to_string());
+            }
+            if want_roman
+                && let Some(r) = row["romanization"].as_str().map(str::trim)
+                && !r.is_empty()
+                && !r.eq_ignore_ascii_case(&uniq[i])
+            {
+                uniq_roman[i] = Some(r.to_string());
+            }
+        }
+    }
+
+    if want_trans && uniq_trans.iter().any(Option::is_none) {
+        let batch = uniq.join(TRANSLATE_SEP);
+        if let Some(got) = google_translate_batch(http, &batch, target_lang, "t").await {
+            for (i, piece) in got.split(TRANSLATE_SEP).enumerate().take(uniq.len()) {
+                let t = piece.trim();
+                if uniq_trans[i].is_none() && !t.is_empty() && !t.eq_ignore_ascii_case(&uniq[i]) {
+                    uniq_trans[i] = Some(t.to_string());
+                }
+            }
+        }
+    }
+    if want_roman && uniq_roman.iter().any(Option::is_none) {
+        let batch = uniq.join(TRANSLATE_SEP);
+        if let Some(got) = google_translate_batch(http, &batch, target_lang, "rm").await {
+            for (i, piece) in got.split(TRANSLATE_SEP).enumerate().take(uniq.len()) {
+                let r = piece.trim();
+                if uniq_roman[i].is_none() && !r.is_empty() && !r.eq_ignore_ascii_case(&uniq[i]) {
+                    uniq_roman[i] = Some(r.to_string());
+                }
+            }
+        }
+    }
+
+    for (orig_idx, slot) in idx_map.into_iter().enumerate() {
+        if let Some(u) = slot {
+            trans[orig_idx] = uniq_trans[u].clone();
+            roman[orig_idx] = uniq_roman[u].clone();
+        }
+    }
+    (trans, roman)
+}
+
+async fn google_translate_batch(
+    http: &reqwest::Client,
+    text: &str,
+    target_lang: &str,
+    dt: &str,
+) -> Option<String> {
+    for (url, client) in GOOGLE_TRANSLATE_ENDPOINTS {
+        let resp = http
+            .post(url)
+            .query(&[
+                ("client", client),
+                ("sl", "auto"),
+                ("tl", target_lang),
+                ("dt", dt),
+            ])
+            .form(&[("q", text)])
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let v: serde_json::Value = resp.json().await.ok()?;
+        if let Some(segs) = v.get(0).and_then(|x| x.as_array()) {
+            let idx = if dt == "rm" { 3 } else { 0 };
+            let joined: String = segs
+                .iter()
+                .filter_map(|s| s.get(idx).or_else(|| s.get(0)).and_then(|x| x.as_str()))
+                .collect();
+            if !joined.trim().is_empty() {
+                return Some(joined);
+            }
+        }
+    }
+    None
 }

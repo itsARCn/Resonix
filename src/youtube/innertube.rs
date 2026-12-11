@@ -382,6 +382,43 @@ impl InnerTubeClient {
         Ok(parse_radio_response(&root))
     }
 
+    pub async fn browse_lyrics(&self, video_id: &str) -> Result<Option<String>, AppError> {
+        let watch = self
+            .post("next", json!({ "videoId": video_id, "isAudioOnly": true }))
+            .await?;
+        let Some(tabs) = watch
+            .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+            .and_then(Value::as_array)
+        else {
+            return Ok(None);
+        };
+        let browse_id = tabs.iter().find_map(|t| {
+            let id = t
+                .pointer("/tabRenderer/endpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)?;
+            id.starts_with("MPLY").then_some(id)
+        });
+        let Some(id) = browse_id else {
+            return Ok(None);
+        };
+        let page = self.post("browse", json!({ "browseId": id })).await?;
+        let text: String = page
+            .pointer("/contents/sectionListRenderer/contents")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|s| {
+                s.pointer("/musicDescriptionShelfRenderer/description/runs")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        let trimmed = text.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    }
+
     async fn visitor_data(&self) -> Option<String> {
         {
             let guard = self.visitor_data.lock().unwrap_or_else(|p| p.into_inner());

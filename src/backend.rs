@@ -652,6 +652,14 @@ pub enum Command {
         arguments: Vec<String>,
     },
     Lyrics(Box<LyricsRequest>),
+    LyricsExtras {
+        uri: String,
+        provider: crate::lyrics::LyricsProvider,
+        lines: Vec<String>,
+        target_lang: String,
+        want_trans: bool,
+        want_roman: bool,
+    },
     Rootlist,
     Reconnect,
     VerifyResume,
@@ -809,6 +817,16 @@ pub enum Event {
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
+    },
+    LyricsSources {
+        uri: String,
+        sources: Vec<crate::lyrics::LyricsSource>,
+    },
+    LyricsExtras {
+        uri: String,
+        provider: crate::lyrics::LyricsProvider,
+        trans: Vec<Option<String>>,
+        roman: Vec<Option<String>>,
     },
     Rootlist {
         result: Result<crate::player::Rootlist, String>,
@@ -1467,73 +1485,6 @@ fn empty_page<T>(offset: u32, limit: u32) -> Page<T> {
     }
 }
 
-/// Parses plain or WebVTT/SRT subtitle text into timed lyrics lines.
-fn parse_subtitles(raw: &str) -> Option<crate::lyrics::Lyrics> {
-    let mut lines = Vec::new();
-    let mut current_time: Option<u32> = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed == "WEBVTT"
-            || trimmed.starts_with("Kind:")
-            || trimmed.starts_with("Language:")
-        {
-            current_time = None;
-            continue;
-        }
-        if let Some((start, _end)) = trimmed.split_once("-->") {
-            current_time = parse_vtt_ms(start.trim());
-            continue;
-        }
-        if trimmed.chars().all(|c| c.is_ascii_digit()) && current_time.is_none() {
-            continue;
-        }
-        let cleaned = strip_html_tags(trimmed);
-        if !cleaned.is_empty() && cleaned != "\u{266a}" {
-            lines.push(crate::lyrics::Line {
-                at_ms: current_time,
-                text: cleaned,
-            });
-        }
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    let synced = lines.iter().all(|l| l.at_ms.is_some());
-    Some(crate::lyrics::Lyrics {
-        lines,
-        synced,
-        instrumental: false,
-    })
-}
-
-fn parse_vtt_ms(ts: &str) -> Option<u32> {
-    let ts = ts.replace(',', ".");
-    let (hms, ms_part) = ts.split_once('.')?;
-    let ms: u32 = ms_part.get(..3).unwrap_or(ms_part).parse().ok()?;
-    let parts: Vec<u32> = hms.split(':').filter_map(|p| p.parse().ok()).collect();
-    let secs = match parts.as_slice() {
-        [m, s] => m * 60 + s,
-        [h, m, s] => h * 3600 + m * 60 + s,
-        _ => return None,
-    };
-    Some(secs.saturating_mul(1000).saturating_add(ms))
-}
-
-fn strip_html_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.trim().to_string()
-}
-
 fn yt_track_from_spotify(track: &Track) -> Option<YtTrack> {
     let vid = track
         .id
@@ -2172,28 +2123,98 @@ impl Worker {
                 Command::Lyrics(req) => {
                     let client = self.http.client();
                     let lyrics_dir = self.dirs.lyrics_cache_dir();
+                    let innertube = Arc::clone(&self.innertube);
                     let extractor = Arc::clone(&self.extractor);
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     let activity = Arc::clone(&self.activity);
                     tokio::spawn(async move {
                         let _busy = BusyGuard::new(activity);
-                        let mut res = match client {
-                            Ok(c) => crate::lyrics::fetch(&c, &lyrics_dir, &req.query)
-                                .await
-                                .map_err(|e| e.to_string()),
-                            Err(e) => Err(e),
+                        let vid = video_id_from_uri(&req.uri).map(str::to_string);
+                        let mut yt_lyrics = if let Some(ref vid) = vid {
+                            innertube.browse_lyrics(vid).await.ok().flatten()
+                        } else {
+                            None
                         };
-                        if matches!(res, Ok(None) | Err(_))
-                            && let Some(vid) = video_id_from_uri(&req.uri)
-                            && let Ok(raw_subs) = extractor.get_subtitles(vid, "en").await
-                            && let Some(parsed) = parse_subtitles(&raw_subs)
+                        if yt_lyrics.is_none()
+                            && let Some(ref vid) = vid
+                            && let Ok(subs) = extractor.get_subtitles(vid, "en").await
+                            && !subs.trim().is_empty()
                         {
-                            res = Ok(Some(parsed));
+                            yt_lyrics = Some(subs);
                         }
+                        let mut sources = match &client {
+                            Ok(c) => {
+                                crate::lyrics::fetch_all_sources(
+                                    c,
+                                    &lyrics_dir,
+                                    &req.query,
+                                    vid.as_deref(),
+                                    yt_lyrics.clone(),
+                                )
+                                .await
+                            }
+                            Err(_) => Vec::new(),
+                        };
+                        if sources.is_empty()
+                            && let Some(path) = req.local_file.as_deref()
+                            && let Some(local) = crate::local_tags::lyrics(path)
+                            && let Some(src) = crate::lyrics::LyricsSource::from_legacy(
+                                crate::lyrics::LyricsProvider::YouTubeMusic,
+                                &local,
+                            )
+                        {
+                            sources.push(src);
+                        }
+                        let legacy = sources
+                            .first()
+                            .map(crate::lyrics::LyricsSource::to_legacy_lyrics);
+                        let res = match (legacy, client) {
+                            (Some(l), _) => Ok(Some(l)),
+                            (None, Ok(_)) => Ok(None),
+                            (None, Err(e)) => Err(e),
+                        };
+                        let _ = events.send(Event::LyricsSources {
+                            uri: req.uri.clone(),
+                            sources,
+                        });
                         let _ = events.send(Event::Lyrics {
                             uri: req.uri,
                             result: res,
+                        });
+                        waker.wake();
+                    });
+                }
+                Command::LyricsExtras {
+                    uri,
+                    provider,
+                    lines,
+                    target_lang,
+                    want_trans,
+                    want_roman,
+                } => {
+                    let client = self.http.client();
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    tokio::spawn(async move {
+                        let (trans, roman) = match client {
+                            Ok(c) => {
+                                crate::lyrics::fetch_line_extras(
+                                    &c,
+                                    &lines,
+                                    &target_lang,
+                                    want_trans,
+                                    want_roman,
+                                )
+                                .await
+                            }
+                            Err(_) => (vec![None; lines.len()], vec![None; lines.len()]),
+                        };
+                        let _ = events.send(Event::LyricsExtras {
+                            uri,
+                            provider,
+                            trans,
+                            roman,
                         });
                         waker.wake();
                     });

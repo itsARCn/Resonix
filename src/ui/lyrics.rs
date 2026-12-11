@@ -1,318 +1,29 @@
-//! The words of the playing track, in a side panel that follows the song.
+//! Full-window Now Playing & Karaoke Lyrics view modeled on ytm-rs, with
+//! blurred album-art backdrop, syllable-synced sweep animation, multi-provider
+//! source picker, translation/romanization toggles, timing offset, and a
+//! hover popout `...` menu.
 
-use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, pos2, vec2};
+use std::sync::Arc;
+use std::time::Duration;
 
+use egui::{
+    Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, UiBuilder, pos2, vec2,
+};
+
+use crate::api::models::PlayableItem;
 use crate::app::App;
 use crate::i18n::{gettext, pgettext};
-use crate::model::{Action, Loadable};
+use crate::lyrics::{LyricsProvider, LyricsSource, SyncKind};
+use crate::model::{Action, Loadable, NowPlayingTab, Page, RowContext};
 use crate::theme::{self, Icon};
 
-use super::widgets;
+use super::karaoke::KaraokeFrame;
+use super::widgets::{self, TrackRow};
 
-const LINE_SIZE: f32 = 19.0;
-const LINE_GAP: f32 = 10.0;
-/// Where the line being sung sits, as a fraction of the visible lyrics from
-/// the top: high up, so the lines to come fill most of the view.
-const SUNG_LINE_AT: f32 = 0.2;
-
-/// How much bigger the line being sung is in full screen.
-const SUNG_LINE_GROWTH: f32 = 1.15;
-
-/// Scrolls so the middle of `line` sits `SUNG_LINE_AT` of the way down the
-/// visible lyrics.
-fn show_sung_line(ui: &egui::Ui, line: Rect, animation: Option<egui::style::ScrollAnimation>) {
-    let above = (ui.clip_rect().height() * SUNG_LINE_AT - line.height() / 2.0).max(0.0);
-    let target = Rect::from_min_max(pos2(line.left(), line.top() - above), line.max);
-    match animation {
-        Some(animation) => ui.scroll_to_rect_animation(target, Some(Align::Min), animation),
-        None => ui.scroll_to_rect(target, Some(Align::Min)),
-    }
-}
-/// How long a line takes to light up or fade.
-const LIGHT_UP_SECONDS: f32 = 0.22;
-
-fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
-    let t = t.clamp(0.0, 1.0);
-    egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
-}
-
-pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let fit = super::yielding_panel(
-        ui.ctx(),
-        "lyrics-panel",
-        theme::SIDE_PANEL_MIN_WIDTH..=640.0,
-        app.settings.lyrics_width,
-        ui.available_width() - super::topbar::least_width(ui.ctx()),
-    );
-    let panel = egui::Panel::right("lyrics-panel")
-        .resizable(true)
-        .default_size(app.settings.lyrics_width)
-        .size_range(fit.range.clone())
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(palette.panel)
-                .inner_margin(Margin::symmetric(12, 12)),
-        );
-    let response = panel.show(ui, |ui| {
-        let window_controls = super::window_controls_reservation(
-            ui.ctx(),
-            app.show_queue_panel,
-            app.show_lyrics_panel,
-            ui.available_width(),
-        );
-        ui.add_space(window_controls.lyrics_top);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            theme::text(
-                ui,
-                gettext(app.locale, "Lyrics"),
-                theme::bold(18.0),
-                palette.text,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::icon_button(
-                    ui,
-                    Icon::X,
-                    18.0,
-                    palette.secondary,
-                    palette.text,
-                    &gettext(app.locale, "Close"),
-                )
-                .clicked()
-                {
-                    app.actions.push(Action::ToggleLyricsPanel);
-                }
-                if theme::icon_button(
-                    ui,
-                    Icon::Expand,
-                    18.0,
-                    palette.secondary,
-                    palette.text,
-                    &gettext(app.locale, "Full screen lyrics"),
-                )
-                .clicked()
-                {
-                    app.actions.push(Action::SetLyricsFullscreen(true));
-                }
-                let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
-                if loaded
-                    && !app.lyrics_following
-                    && theme::pill_button(
-                        ui,
-                        &palette,
-                        &pgettext(app.locale, "lyrics", "Follow"),
-                        false,
-                    )
-                    .clicked()
-                {
-                    app.lyrics_following = true;
-                    app.lyrics_line_shown = None;
-                }
-            });
-        });
-        ui.add_space(8.0);
-        contents(app, ui);
-    });
-    let current_width = response.response.rect.width();
-    if (app.settings.lyrics_width - current_width).abs() > 1.0
-        && super::panel_width_chosen(ui.ctx(), "lyrics-panel", &fit)
-    {
-        app.settings.lyrics_width = current_width;
-        app.actions.push(Action::SettingsChanged);
-    }
-}
-
-fn contents(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let Some(now) = app.now_playing() else {
-        widgets::empty_state(
-            ui,
-            &palette,
-            Icon::Mic,
-            &gettext(app.locale, "Nothing playing"),
-            &gettext(app.locale, "Play a song to see its lyrics."),
-        );
-        return;
-    };
-    let lyrics = match &app.lyrics {
-        Loadable::NotLoaded | Loadable::Loading => {
-            if !app.network_reachable {
-                widgets::empty_state(
-                    ui,
-                    &palette,
-                    Icon::WifiOff,
-                    &gettext(app.locale, "You're offline"),
-                    &gettext(
-                        app.locale,
-                        "Resonix will reconnect automatically when your connection returns.",
-                    ),
-                );
-            } else {
-                widgets::loading_row(ui, &palette, app.locale);
-            }
-            return;
-        }
-        Loadable::Failed(error) => {
-            if !app.network_reachable {
-                widgets::empty_state(
-                    ui,
-                    &palette,
-                    Icon::WifiOff,
-                    &gettext(app.locale, "You're offline"),
-                    &gettext(
-                        app.locale,
-                        "Resonix will reconnect automatically when your connection returns.",
-                    ),
-                );
-                return;
-            }
-            let message = gettext(
-                app.locale,
-                // Translators: Keep {error} unchanged. It is the original failure detail.
-                "Couldn't fetch the lyrics: {error}",
-            )
-            .replace("{error}", error);
-            ui.add_space(8.0);
-            theme::text(ui, message, theme::regular(13.0), palette.secondary);
-            ui.add_space(8.0);
-            if theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false).clicked()
-            {
-                app.request_lyrics();
-            }
-            return;
-        }
-        Loadable::Loaded(None) => {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::Mic,
-                &gettext(app.locale, "No lyrics"),
-                &gettext(app.locale, "No lyrics found for this track."),
-            );
-            return;
-        }
-        Loadable::Loaded(Some(lyrics)) if lyrics.instrumental => {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::Music,
-                &gettext(app.locale, "Instrumental"),
-                &gettext(app.locale, "No timed lyrics for this track."),
-            );
-            return;
-        }
-        Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
-    };
-
-    let active = lyrics.active_line(now.position_ms);
-    let follow = app.lyrics_following && app.lyrics_line_shown != Some(active);
-    // The line being sung is bold and in the accent colour; every other
-    // line is quiet, regular text, the same before and after it has been
-    // sung. A line takes 220 ms to light up or fade, as in omarchy-lyrics.
-    let quiet = palette.text.gamma_multiply(0.45);
-    let scroll = crate::autoscroll::show(
-        ui,
-        egui::ScrollArea::vertical()
-            .id_salt("lyrics-scroll")
-            .auto_shrink([false, false]),
-        egui::Vec2b::new(false, true),
-        |ui| {
-            // Before the first line there is nothing to highlight, so the
-            // panel sits at the top rather than wherever it was left.
-            if follow && lyrics.synced && active.is_none() {
-                let top = ui.cursor().min;
-                ui.scroll_to_rect(
-                    egui::Rect::from_min_size(top, egui::vec2(1.0, 1.0)),
-                    Some(Align::Min),
-                );
-            }
-            ui.add_space(12.0);
-            for (index, line) in lyrics.lines.iter().enumerate() {
-                let is_active = active == Some(index);
-                let lit = ui.ctx().animate_bool_with_time(
-                    egui::Id::new("lyric-line").with(index),
-                    is_active,
-                    crate::motion::seconds(ui.ctx(), LIGHT_UP_SECONDS),
-                );
-                let color = blend(quiet, palette.accent, lit);
-                let font = if lit > 0.5 {
-                    theme::bold(LINE_SIZE)
-                } else {
-                    theme::regular(LINE_SIZE)
-                };
-                // A timed line with no words is the band playing on.
-                let text = if line.text.is_empty() && lyrics.synced {
-                    "\u{266a}"
-                } else {
-                    line.text.as_str()
-                };
-                let sense = if lyrics.synced {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                };
-                let response = if crate::bidi::is_rtl(text) {
-                    let galley = crate::bidi::layout(
-                        ui.painter(),
-                        text,
-                        font,
-                        color,
-                        ui.available_width(),
-                        usize::MAX,
-                        None,
-                    );
-                    ui.add(egui::Label::new(galley).sense(sense))
-                } else {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(text).font(font).color(color))
-                            .sense(sense),
-                    )
-                };
-                crate::autoscroll::row(ui, &response);
-                let rect = response.rect;
-                if lyrics.synced
-                    && response.clicked()
-                    && let Some(at_ms) = line.at_ms
-                {
-                    app.actions.push(Action::Seek(at_ms));
-                    app.lyrics_following = true;
-                }
-                if is_active && follow {
-                    show_sung_line(ui, rect, None);
-                }
-                ui.add_space(LINE_GAP);
-            }
-            // Words without timing can only be followed by the clock: sit
-            // at the part of the text the song is probably at.
-            if app.lyrics_following && !lyrics.synced && now.duration_ms > 0 {
-                let fraction =
-                    (f64::from(now.position_ms) / f64::from(now.duration_ms)).clamp(0.0, 1.0);
-                let content = ui.min_rect();
-                let y = content.top() + content.height() * fraction as f32;
-                ui.scroll_to_rect(
-                    egui::Rect::from_min_max(
-                        egui::pos2(content.left(), y),
-                        egui::pos2(content.right(), y + 1.0),
-                    ),
-                    Some(Align::Center),
-                );
-            }
-            // Room for the last line to rise to where a sung line sits.
-            ui.add_space((ui.clip_rect().height() * (1.0 - SUNG_LINE_AT)).max(60.0));
-        },
-    );
-    crate::autoscroll::lyrics(ui, scroll.id);
-    // Scrolling by hand means the reader wants to look elsewhere; the
-    // Follow button in the header picks the song back up.
-    if ui.rect_contains_pointer(scroll.inner_rect)
-        && ui.input(|input| input.smooth_scroll_delta.y != 0.0)
-    {
-        app.lyrics_following = false;
-    }
-    app.lyrics_line_shown = Some(active);
-}
+const LYRICS_BESIDE_WIDTH: f32 = 660.0;
+const COVER_BESIDE_MIN_WIDTH: f32 = 860.0;
+const BACKDROP_GLOW: f32 = 0.2;
+const BACKDROP_DIM: std::ops::RangeInclusive<f32> = 0.2..=0.32;
 
 pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
@@ -320,9 +31,6 @@ pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             let rect = ui.max_rect();
             background(app, ui, rect);
-            // The empty space is the backdrop's switch, as the player bar's
-            // is its visualizer's. Everything drawn after this takes its own
-            // clicks, and a drag is no click.
             #[cfg(feature = "milkdrop")]
             if ui
                 .interact(rect, ui.id().with("lyrics-backdrop"), Sense::click())
@@ -330,56 +38,48 @@ pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::ToggleLyricsMilkdrop);
             }
-            let top = theme::titlebar_inset(ui.ctx()) + 24.0;
+            let top = theme::titlebar_inset(ui.ctx()) + 16.0;
             if app.now_playing().is_some() && rect.width() >= COVER_BESIDE_MIN_WIDTH {
                 with_cover(app, ui, rect, top);
-                return;
+            } else {
+                compact_layout(app, ui, rect, top);
             }
-            let width = fullscreen_content_width(rect.width());
-            let region = Rect::from_min_max(
-                pos2(rect.center().x - width / 2.0, rect.top() + top),
-                pos2(rect.center().x + width / 2.0, rect.bottom()),
-            );
-            let mut content = ui.new_child(UiBuilder::new().max_rect(region));
-            fullscreen_header(app, &mut content);
-            content.add_space(20.0);
-            track_heading(app, &mut content);
-            content.add_space(16.0);
-            fullscreen_contents(app, &mut content);
         });
 }
 
-/// The widest the lyrics get beside the cover, so lines stay easy to read.
-const LYRICS_BESIDE_WIDTH: f32 = 640.0;
+fn compact_layout(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
+    let width = fullscreen_content_width(rect.width());
+    let header_band = Rect::from_min_max(
+        pos2(rect.left() + 20.0, rect.top() + top),
+        pos2(rect.right() - 20.0, rect.bottom() - 24.0),
+    );
+    let mut header = ui.new_child(UiBuilder::new().max_rect(header_band));
+    fullscreen_header(app, &mut header);
+    let content_top = header.min_rect().bottom() + 14.0;
+    let region = Rect::from_min_max(
+        pos2(rect.center().x - width / 2.0, content_top),
+        pos2(rect.center().x + width / 2.0, rect.bottom() - 24.0),
+    );
+    let mut content = ui.new_child(UiBuilder::new().max_rect(region));
+    track_heading(app, &mut content);
+    content.add_space(16.0);
+    right_panel_contents(app, &mut content, true);
+}
 
-/// The narrowest window that shows the cover beside the lyrics; narrower
-/// ones keep a single column with a small cover in the heading.
-const COVER_BESIDE_MIN_WIDTH: f32 = 900.0;
-
-/// Full screen with the cover large: beside the lyrics when there are
-/// words to follow, and alone in the middle when there are none, a calm
-/// view of what is playing.
 fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
     let outer = Rect::from_min_max(
-        pos2(rect.left() + 48.0, rect.top() + top),
-        pos2(rect.right() - 48.0, rect.bottom() - 40.0),
+        pos2(rect.left() + 36.0, rect.top() + top),
+        pos2(rect.right() - 36.0, rect.bottom() - 28.0),
     );
     let mut header = ui.new_child(UiBuilder::new().max_rect(outer));
     fullscreen_header(app, &mut header);
     let below = Rect::from_min_max(
-        pos2(outer.left(), header.min_rect().bottom() + 24.0),
+        pos2(outer.left(), header.min_rect().bottom() + 20.0),
         outer.max,
     );
-    // The cover moves aside only for words to read. While they load it
-    // stays in the middle, so a song that turns out to have none never
-    // moves at all.
-    let words = matches!(&app.lyrics, Loadable::Loaded(Some(lyrics)) if !lyrics.instrumental);
-    // The queue docks right while its flag is on, in both arrangements.
-    // Without it the room below is untouched, preserving the stock layout.
-    let gap = 64.0;
+
+    let gap = 56.0;
     let queue_width = if app.show_queue_panel {
-        // Shared with the side panel's persisted width; the column's drag
-        // strip below writes the same field.
         app.settings.queue_width.clamp(
             super::queue::FULLSCREEN_COLUMN_MIN,
             super::queue::FULLSCREEN_COLUMN_MAX,
@@ -388,7 +88,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         0.0
     };
     let queue_gap = if app.show_queue_panel { gap } else { 0.0 };
-    let lyrics_end = below.right() - queue_width - queue_gap;
+    let work_right = below.right() - queue_width - queue_gap;
     if app.show_queue_panel {
         let queue_rect = Rect::from_min_max(
             pos2(below.right() - queue_width, below.top()),
@@ -397,119 +97,990 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         let mut queue_ui = ui.new_child(UiBuilder::new().max_rect(queue_rect));
         super::queue::fullscreen_column(app, &mut queue_ui);
     }
-    if words {
-        if app.show_queue_panel {
-            // The cover docks left; the lyrics take the middle that remains.
-            let room = lyrics_end - below.left();
-            let side = (room * 0.42).min(below.height() - 90.0).clamp(160.0, 520.0);
-            let column = Rect::from_min_size(
-                pos2(below.left(), below.center().y - (side + 90.0) / 2.0),
-                vec2(side, side + 90.0),
-            );
-            big_cover(app, ui, column, Align::Min);
-            let lyrics_avail = lyrics_end - column.right() - gap;
-            let lyrics_width = lyrics_avail.clamp(80.0, LYRICS_BESIDE_WIDTH);
-            // Centre the block between the cover and the queue when there is
-            // room to spare; it hugs the cover on narrow windows.
-            let lyrics_x = column.right() + gap + (lyrics_avail - lyrics_width).max(0.0) / 2.0;
-            let lyrics = Rect::from_min_max(
-                pos2(lyrics_x, below.top()),
-                pos2(lyrics_x + lyrics_width, below.bottom()),
-            );
-            let mut content = ui.new_child(UiBuilder::new().max_rect(lyrics));
-            fullscreen_contents(app, &mut content);
-        } else {
-            // The cover and the lyrics are one group, centred in the window.
-            let side = (below.width() * 0.38)
-                .min(below.height() - 90.0)
-                .clamp(200.0, 520.0);
-            let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
-            let left = below.center().x - (side + gap + lyrics_width) / 2.0;
-            let column = Rect::from_min_size(
-                pos2(left, below.center().y - (side + 90.0) / 2.0),
-                vec2(side, side + 90.0),
-            );
-            big_cover(app, ui, column, Align::Min);
-            let lyrics = Rect::from_min_max(
-                pos2(column.right() + gap, below.top()),
-                pos2(column.right() + gap + lyrics_width, below.bottom()),
-            );
-            let mut content = ui.new_child(UiBuilder::new().max_rect(lyrics));
-            fullscreen_contents(app, &mut content);
-        }
+
+    let side = ((work_right - below.left()) * 0.36)
+        .min(below.height() - 96.0)
+        .clamp(220.0, 480.0);
+    if app.np_tab == NowPlayingTab::Lyrics && !has_lyrics_words(app) {
+        let center_x = (below.left() + work_right) * 0.5;
+        let solo_side = ((work_right - below.left()) * 0.42)
+            .min(below.height() - 160.0)
+            .clamp(220.0, 440.0);
+        let cover_h = solo_side + 86.0;
+        let cover_top = (below.center().y - (cover_h + 72.0) * 0.5).max(below.top());
+        let cover_col = Rect::from_min_size(
+            pos2(center_x - solo_side * 0.5, cover_top),
+            vec2(solo_side, cover_h),
+        );
+        big_cover(app, ui, cover_col, Align::Center);
+        centered_empty_lyrics_status(
+            app,
+            ui,
+            Rect::from_min_max(
+                pos2(below.left(), cover_col.bottom() + 12.0),
+                pos2(work_right, below.bottom()),
+            ),
+        );
+        return;
+    }
+
+    let right_width = (work_right - below.left() - side - gap).clamp(240.0, LYRICS_BESIDE_WIDTH);
+    let group_left = (below.left()
+        + (work_right - below.left() - (side + gap + right_width)) * 0.5)
+        .max(below.left());
+    let cover_col = Rect::from_min_size(
+        pos2(group_left, below.center().y - (side + 86.0) / 2.0),
+        vec2(side, side + 86.0),
+    );
+    big_cover(app, ui, cover_col, Align::Min);
+
+    let panel_rect = Rect::from_min_max(
+        pos2(cover_col.right() + gap, below.top()),
+        pos2(
+            (cover_col.right() + gap + right_width).min(work_right),
+            below.bottom(),
+        ),
+    );
+    let mut panel_ui = ui.new_child(UiBuilder::new().max_rect(panel_rect));
+    right_panel_contents(app, &mut panel_ui, false);
+}
+
+fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
+    let palette = theme::Palette::dark();
+    let footprint = fastframe_titlebar::footprint(ui.ctx(), theme::CUSTOM_TOP_BAR_HEIGHT);
+    let left_pad = if footprint.left > 0.0 {
+        footprint.left + 8.0
     } else {
-        let span = Rect::from_min_max(
-            pos2(below.left(), below.top()),
-            pos2(lyrics_end, below.bottom()),
-        );
-        // Without the queue the span is the whole room, matching the stock
-        // centred cover exactly.
-        let min_side = if app.show_queue_panel { 160.0 } else { 200.0 };
-        let side = (span.height() - 140.0)
-            .min(span.width() * 0.5)
-            .clamp(min_side, 560.0);
-        let column = Rect::from_center_size(span.center(), vec2(side, side + 90.0));
-        big_cover(app, ui, column, Align::Center);
-        // Why there are no words, quietly, under the song, or that they
-        // are still being fetched.
-        let (heading, detail) = match &app.lyrics {
-            Loadable::Loaded(Some(_)) => (
-                gettext(app.locale, "Instrumental"),
-                gettext(app.locale, "No timed lyrics for this track."),
-            ),
-            Loadable::Loaded(None) => (
-                gettext(app.locale, "No lyrics"),
-                gettext(app.locale, "No lyrics found for this track."),
-            ),
-            Loadable::Failed(error) => (
-                gettext(
-                    app.locale,
-                    // Translators: Keep {error} unchanged. It is the original failure detail.
-                    "Couldn't fetch the lyrics: {error}",
-                )
-                .replace("{error}", error)
-                .into(),
-                Default::default(),
-            ),
-            Loadable::NotLoaded | Loadable::Loading => {
-                (gettext(app.locale, "Loading…"), Default::default())
+        0.0
+    };
+    let right_pad = if footprint.right > 0.0 {
+        (footprint.right + 14.0 - 20.0).max(0.0)
+    } else {
+        0.0
+    };
+    let full_rect = ui.available_rect_before_wrap();
+    let safe_rect = Rect::from_min_max(
+        pos2(full_rect.left() + left_pad, full_rect.top()),
+        pos2(full_rect.right() - right_pad, full_rect.bottom()),
+    );
+    let mut header_ui = ui.new_child(UiBuilder::new().max_rect(safe_rect));
+    let header_rect = header_ui.available_rect_before_wrap();
+    header_ui.horizontal(|ui| {
+        if theme::icon_button(
+            ui,
+            Icon::ChevronDown,
+            20.0,
+            Color32::from_gray(220),
+            Color32::WHITE,
+            &gettext(app.locale, "Close"),
+        )
+        .clicked()
+        {
+            if app.lyrics_fullscreen.is_some() {
+                app.actions.push(Action::SetLyricsFullscreen(false));
+            } else {
+                app.actions.push(Action::ToggleLyricsPanel);
             }
-        };
-        let heading = ui.painter().text(
-            pos2(column.center().x, column.bottom() + 8.0),
-            egui::Align2::CENTER_TOP,
-            heading,
-            theme::semibold(13.0),
-            Color32::from_gray(200),
-        );
-        if matches!(app.lyrics, Loadable::Failed(_)) {
-            let retry = Rect::from_center_size(
-                pos2(column.center().x, heading.bottom() + 24.0),
-                vec2(column.width(), 32.0),
-            );
-            let mut retry_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(retry)
-                    .layout(Layout::top_down(Align::Center)),
-            );
-            let label = gettext(app.locale, "Try again");
-            if theme::pill_button(&mut retry_ui, &theme::Palette::dark(), &label, false).clicked() {
-                app.actions.push(Action::RetryLyrics);
-            }
-            return;
         }
-        ui.painter().text(
-            pos2(column.center().x, heading.bottom() + 4.0),
-            egui::Align2::CENTER_TOP,
-            detail,
-            theme::regular(13.0),
-            Color32::from_gray(170),
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let menu_right = ui.cursor().right();
+            let (dots_resp, menu_open) = options_menu(app, ui);
+
+            ui.add_space(6.0);
+            let fs_icon = if app.lyrics_fullscreen.is_some() {
+                Icon::Shrink
+            } else {
+                Icon::Expand
+            };
+            let fs_btn = theme::icon_button(
+                ui,
+                fs_icon,
+                16.0,
+                Color32::from_gray(220),
+                Color32::WHITE,
+                &gettext(
+                    app.locale,
+                    if app.lyrics_fullscreen.is_some() {
+                        "Leave full screen (Esc)"
+                    } else {
+                        "Full screen lyrics"
+                    },
+                ),
+            );
+            if fs_btn.clicked() {
+                app.actions
+                    .push(Action::SetLyricsFullscreen(app.lyrics_fullscreen.is_none()));
+            }
+
+            if app.np_tab == NowPlayingTab::Lyrics && !app.lyrics_following {
+                ui.add_space(6.0);
+                let follow_btn = frosted_tab_pill(
+                    ui,
+                    &palette,
+                    &pgettext(app.locale, "lyrics", "Follow"),
+                    false,
+                );
+                if follow_btn.clicked() {
+                    app.actions.push(Action::FollowLyrics);
+                }
+            }
+
+            let extras_id = egui::Id::new("np-header-extras-state");
+            let (full_w, focused) = ui
+                .ctx()
+                .data(|d| d.get_temp::<(f32, bool)>(extras_id))
+                .unwrap_or((220.0, false));
+            let near = Rect::from_min_max(
+                pos2(ui.cursor().right() - full_w - 36.0, header_rect.top() - 4.0),
+                pos2(menu_right + 12.0, header_rect.top() + 44.0),
+            );
+            let hovered = dots_resp.hovered()
+                || fs_btn.hovered()
+                || ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| near.contains(p));
+            let want_open = hovered || focused || menu_open || app.np_tab != NowPlayingTab::Lyrics;
+            let anim_t = ui.ctx().animate_bool_with_time(
+                egui::Id::new("np-header-extras-anim"),
+                want_open,
+                0.18,
+            );
+            if anim_t <= 0.01 {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(extras_id, (full_w, false)));
+                return;
+            }
+            ui.add_space(6.0);
+            let (measured_w, now_focused) = header_extras_strip(app, ui, &palette, full_w, anim_t);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(extras_id, (measured_w, now_focused)));
+        });
+    });
+    ui.advance_cursor_after_rect(header_ui.min_rect());
+}
+
+fn header_extras_strip(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    full_w: f32,
+    t: f32,
+) -> (f32, bool) {
+    let (slot, _) = ui.allocate_exact_size(vec2(full_w * t, 32.0), Sense::hover());
+    let mut strip_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                pos2(slot.right() - full_w, slot.top()),
+                slot.max,
+            ))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    strip_ui.set_clip_rect(slot.intersect(ui.clip_rect()));
+    strip_ui.multiply_opacity(t);
+    strip_ui.spacing_mut().item_spacing.x = 6.0;
+
+    let rel_btn = frosted_tab_pill(
+        &mut strip_ui,
+        palette,
+        &gettext(app.locale, "Related"),
+        app.np_tab == NowPlayingTab::Related,
+    );
+    if rel_btn.clicked() {
+        app.actions
+            .push(Action::SetNowPlayingTab(NowPlayingTab::Related));
+    }
+
+    let up_btn = frosted_tab_pill(
+        &mut strip_ui,
+        palette,
+        &gettext(app.locale, "Up next"),
+        app.np_tab == NowPlayingTab::UpNext,
+    );
+    if up_btn.clicked() {
+        app.actions
+            .push(Action::SetNowPlayingTab(NowPlayingTab::UpNext));
+    }
+
+    let lyr_btn = frosted_tab_pill(
+        &mut strip_ui,
+        palette,
+        &gettext(app.locale, "Lyrics"),
+        app.np_tab == NowPlayingTab::Lyrics,
+    );
+    if lyr_btn.clicked() {
+        app.actions
+            .push(Action::SetNowPlayingTab(NowPlayingTab::Lyrics));
+    }
+
+    let focused = rel_btn.has_focus() || up_btn.has_focus() || lyr_btn.has_focus();
+    let measured = strip_ui.min_rect().width().max(180.0);
+    (measured, focused)
+}
+
+fn frosted_tab_pill(
+    ui: &mut egui::Ui,
+    _palette: &theme::Palette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let font = theme::semibold(13.0);
+    let galley = crate::bidi::layout(
+        ui.painter(),
+        label,
+        font,
+        if active {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        },
+        200.0,
+        1,
+        None,
+    );
+    let size = vec2(galley.size().x + 22.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if active {
+            Color32::WHITE
+        } else if resp.hovered() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
         );
+        ui.painter().galley(
+            text_pos,
+            galley,
+            if active {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            },
+        );
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn options_menu(app: &mut App, ui: &mut egui::Ui) -> (egui::Response, bool) {
+    let size = vec2(32.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let popup_id = egui::Popup::default_response_id(&resp);
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if ui.is_rect_visible(rect) {
+        let fill = if open || resp.hovered() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        };
+        ui.painter().circle_filled(rect.center(), 16.0, fill);
+        let dot_color = if open || resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(230)
+        };
+        for dx in [-5.0, 0.0, 5.0] {
+            ui.painter()
+                .circle_filled(rect.center() + vec2(dx, 0.0), 1.6, dot_color);
+        }
+    }
+    let resp = resp
+        .on_hover_text(gettext(app.locale, "Options"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let dark = theme::Palette::dark();
+    egui::Popup::menu(&resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(
+            Frame::new()
+                .fill(Color32::from_rgb(24, 24, 30))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(8)),
+        )
+        .show(|ui| {
+            ui.set_width(260.0);
+            menu_body_contents(app, ui, &dark);
+        });
+
+    (resp, open)
+}
+
+fn menu_body_contents(app: &mut App, ui: &mut egui::Ui, palette: &theme::Palette) {
+    let Some(now) = app.now_playing() else {
+        return;
+    };
+
+    // Quick-action top icon bar (Resonix actions only, no duplicate rows below).
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let saved = app.is_saved(&now.uri) == Some(true);
+        if menu_icon_btn(
+            ui,
+            if saved {
+                Icon::HeartFilled
+            } else {
+                Icon::Heart
+            },
+            if saved {
+                palette.accent
+            } else {
+                Color32::WHITE
+            },
+            &gettext(
+                app.locale,
+                if saved {
+                    "Remove from Liked Songs"
+                } else {
+                    "Save to Liked Songs"
+                },
+            ),
+        )
+        .clicked()
+        {
+            app.actions.push(Action::ToggleSaved(now.uri.clone()));
+            ui.close();
+        }
+        if menu_icon_btn(
+            ui,
+            Icon::ListPlus,
+            Color32::WHITE,
+            &gettext(app.locale, "Add to queue"),
+        )
+        .clicked()
+        {
+            app.actions.push(Action::AddToQueue {
+                uri: now.uri.clone(),
+                label: now.title.clone(),
+            });
+            ui.close();
+        }
+        if menu_icon_btn(
+            ui,
+            Icon::Radio,
+            Color32::WHITE,
+            &gettext(app.locale, "Go to song radio"),
+        )
+        .clicked()
+        {
+            app.actions.push(Action::Open(Page::Radio(now.uri.clone())));
+            ui.close();
+        }
+    });
+
+    widgets::menu_separator(ui, palette);
+
+    // Lyrics provider selector + Translation + Romanization + Timing controls.
+    let active_src = app.active_lyrics_source().cloned();
+    let (active_name, active_sync) = match &active_src {
+        Some(src) => (src.provider.name(), Some(src.sync)),
+        None => ("No lyrics", None),
+    };
+    let can_pick = !app.lyrics_sources.is_empty();
+    let src_row_id = ui.make_persistent_id("np-lyrics-source-sub");
+    let prev_src_rect = ui
+        .ctx()
+        .data(|d| d.get_temp::<Rect>(src_row_id))
+        .unwrap_or(Rect::NOTHING);
+    let src_open = menu_value_row(
+        ui,
+        &gettext(app.locale, "Lyrics source"),
+        active_name,
+        active_sync.map(sync_dot_color),
+        can_pick,
+        src_row_id,
+    );
+    let src_hover = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+        src_open.rect.expand(4.0).contains(p) || prev_src_rect.expand(6.0).contains(p)
+    });
+    if can_pick && (src_open.hovered() || src_hover) {
+        let popup_anchor = pos2(ui.max_rect().left() - 294.0, src_open.rect.top() - 4.0);
+        let area_resp = egui::Area::new(src_row_id.with("panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_anchor)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(24, 24, 30))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(276.0);
+                        let sources = app.lyrics_sources.clone();
+                        for src in sources {
+                            let is_active = active_src
+                                .as_ref()
+                                .is_some_and(|a| a.provider == src.provider);
+                            if source_picker_row(ui, src.provider.name(), src.sync, is_active)
+                                .clicked()
+                            {
+                                app.actions.push(Action::SetLyricsSource(src.provider));
+                            }
+                        }
+                    });
+            });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(src_row_id, area_resp.response.rect));
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<Rect>(src_row_id));
+    }
+
+    if menu_switch_row(
+        ui,
+        palette,
+        &gettext(app.locale, "Translation"),
+        app.lyrics_show_translation,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ToggleLyricsTranslation);
+    }
+
+    if menu_switch_row(
+        ui,
+        palette,
+        &gettext(app.locale, "Romanization"),
+        app.lyrics_show_romanization,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ToggleLyricsRomanization);
+    }
+
+    menu_timing_row(app, ui);
+
+    let has_album = now.album_id.as_deref().is_some_and(|id| !id.is_empty());
+    let has_artist = now
+        .artists
+        .first()
+        .and_then(|a| a.id.as_deref())
+        .is_some_and(|id| !id.is_empty());
+    if has_album || has_artist {
+        widgets::menu_separator(ui, palette);
+    }
+    if let Some(album_id) = now.album_id.clone()
+        && !album_id.is_empty()
+        && menu_action_row(ui, Icon::Disc, &gettext(app.locale, "Go to album")).clicked()
+    {
+        app.actions.push(Action::Open(Page::Album(album_id)));
+        ui.close();
+    }
+    if let Some(artist_id) = now
+        .artists
+        .first()
+        .and_then(|a| a.id.as_ref())
+        .filter(|id| !id.is_empty())
+        .cloned()
+        && menu_action_row(ui, Icon::Music, &gettext(app.locale, "Go to artist")).clicked()
+    {
+        app.actions.push(Action::Open(Page::Artist(artist_id)));
+        ui.close();
     }
 }
 
-/// The playing song's cover filling the top of `column`, with its title and
-/// artists beneath, aligned to its left edge or centred.
+fn sync_dot_color(sync: SyncKind) -> Color32 {
+    match sync {
+        SyncKind::Syllable => Color32::from_rgb(0x4a, 0xde, 0x80),
+        SyncKind::Word => Color32::from_rgb(0x60, 0xa5, 0xfa),
+        SyncKind::Line => Color32::from_rgb(0xfb, 0xbf, 0x24),
+        SyncKind::Unsynced => Color32::from_gray(145),
+    }
+}
+
+fn menu_icon_btn(ui: &mut egui::Ui, icon: Icon, tint: Color32, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            );
+        }
+        theme::paint_icon(ui, icon, rect, 16.0, tint);
+    }
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_value_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    dot: Option<Color32>,
+    opens: bool,
+    _id: egui::Id,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), 30.0),
+        if opens {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if ui.is_rect_visible(rect) {
+        if opens && resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            );
+        }
+        ui.painter().text(
+            pos2(rect.left() + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            theme::regular(13.5),
+            Color32::WHITE,
+        );
+        let val_x = rect.right() - if opens { 22.0 } else { 8.0 };
+        let val_galley = crate::bidi::layout(
+            ui.painter(),
+            value,
+            theme::regular(12.5),
+            Color32::from_gray(180),
+            120.0,
+            1,
+            Some(crate::bidi::ELLIPSIS),
+        );
+        let val_w = val_galley.size().x;
+        ui.painter().galley(
+            pos2(val_x - val_w, rect.center().y - val_galley.size().y * 0.5),
+            val_galley,
+            Color32::from_gray(180),
+        );
+        if let Some(color) = dot {
+            ui.painter()
+                .circle_filled(pos2(val_x - val_w - 8.0, rect.center().y), 3.0, color);
+        }
+        if opens {
+            let arrow_rect = Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.center().y),
+                vec2(12.0, 12.0),
+            );
+            theme::paint_icon(
+                ui,
+                Icon::ChevronRight,
+                arrow_rect,
+                12.0,
+                Color32::from_gray(170),
+            );
+        }
+    }
+    resp.on_hover_cursor(if opens {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    })
+}
+
+fn source_picker_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    sync: SyncKind,
+    active: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
+        }
+        ui.painter().circle_filled(
+            pos2(rect.left() + 12.0, rect.center().y),
+            3.0,
+            sync_dot_color(sync),
+        );
+        ui.painter().text(
+            pos2(rect.left() + 24.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            theme::regular(13.5),
+            Color32::WHITE,
+        );
+        let tag_x = rect.right() - if active { 26.0 } else { 10.0 };
+        ui.painter().text(
+            pos2(tag_x, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            sync.label(),
+            theme::regular(12.0),
+            Color32::from_gray(165),
+        );
+        if active {
+            let check_rect = Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.center().y),
+                vec2(12.0, 12.0),
+            );
+            theme::paint_icon(ui, Icon::Check, check_rect, 12.0, Color32::WHITE);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_switch_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    on: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            );
+        }
+        ui.painter().text(
+            pos2(rect.left() + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            theme::regular(13.5),
+            Color32::WHITE,
+        );
+        let pill =
+            Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(28.0, 16.0));
+        let bg = if on {
+            palette.accent
+        } else {
+            Color32::from_gray(75)
+        };
+        ui.painter().rect_filled(pill, CornerRadius::same(8), bg);
+        let knob_x = if on {
+            pill.right() - 8.0
+        } else {
+            pill.left() + 8.0
+        };
+        ui.painter()
+            .circle_filled(pos2(knob_x, pill.center().y), 5.5, Color32::WHITE);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_timing_row(app: &mut App, ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        gettext(app.locale, "Timing"),
+        theme::regular(13.5),
+        Color32::WHITE,
+    );
+    let mut sub = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(4.0, 0.0)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    sub.spacing_mut().item_spacing.x = 4.0;
+    if theme::icon_button(
+        &mut sub,
+        Icon::ChevronRight,
+        13.0,
+        Color32::from_gray(200),
+        Color32::WHITE,
+        &gettext(app.locale, "Later (+0.1s)"),
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ShiftLyricsTiming(100));
+    }
+    let secs = f64::from(app.lyrics_offset_ms) / 1000.0;
+    let label = if app.lyrics_offset_ms == 0 {
+        "0.0s".to_string()
+    } else {
+        format!("{secs:+.1}s")
+    };
+    let time_resp = sub.add(
+        egui::Label::new(
+            egui::RichText::new(label)
+                .font(theme::regular(12.5))
+                .color(Color32::from_gray(215)),
+        )
+        .sense(Sense::click()),
+    );
+    if time_resp.double_clicked() {
+        app.actions.push(Action::ShiftLyricsTiming(0));
+    }
+    if theme::icon_button(
+        &mut sub,
+        Icon::ChevronLeft,
+        13.0,
+        Color32::from_gray(200),
+        Color32::WHITE,
+        &gettext(app.locale, "Earlier (-0.1s)"),
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ShiftLyricsTiming(-100));
+    }
+}
+
+fn menu_action_row(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            );
+        }
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(15.0, 15.0));
+        theme::paint_icon(ui, icon, icon_rect, 15.0, Color32::from_gray(210));
+        ui.painter().text(
+            pos2(rect.left() + 30.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            theme::regular(13.5),
+            Color32::WHITE,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn has_lyrics_words(app: &App) -> bool {
+    app.active_lyrics_source()
+        .is_some_and(|s| !s.lines.is_empty())
+        || matches!(
+            &app.lyrics,
+            Loadable::Loaded(Some(l)) if !l.instrumental && !l.lines.is_empty()
+        )
+}
+
+fn centered_status_line(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32) {
+    let wrap_w = ui.available_width().max(120.0);
+    let galley = crate::bidi::layout(ui.painter(), text, font, color, wrap_w, usize::MAX, None);
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(rect.min, galley, color);
+    }
+}
+
+fn centered_empty_lyrics_status(app: &mut App, ui: &mut egui::Ui, area: Rect) {
+    let palette = theme::Palette::dark();
+    let mut box_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(area)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    box_ui.spacing_mut().item_spacing.y = 8.0;
+    match &app.lyrics {
+        Loadable::NotLoaded | Loadable::Loading => {
+            widgets::loading_row(&mut box_ui, &palette, app.locale);
+        }
+        Loadable::Failed(error) => {
+            let message =
+                gettext(app.locale, "Couldn't fetch the lyrics: {error}").replace("{error}", error);
+            centered_status_line(
+                &mut box_ui,
+                &message,
+                theme::regular(13.0),
+                Color32::from_gray(225),
+            );
+            if theme::pill_button(
+                &mut box_ui,
+                &palette,
+                &gettext(app.locale, "Try again"),
+                false,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::RetryLyrics);
+            }
+        }
+        Loadable::Loaded(Some(l)) if l.instrumental => {
+            centered_status_line(
+                &mut box_ui,
+                &gettext(app.locale, "Instrumental"),
+                theme::semibold(15.0),
+                Color32::WHITE,
+            );
+            centered_status_line(
+                &mut box_ui,
+                &gettext(app.locale, "No timed lyrics for this track."),
+                theme::regular(13.0),
+                Color32::from_gray(210),
+            );
+        }
+        Loadable::Loaded(None) | Loadable::Loaded(Some(_)) => {
+            centered_status_line(
+                &mut box_ui,
+                &gettext(app.locale, "No lyrics"),
+                theme::semibold(15.0),
+                Color32::WHITE,
+            );
+            centered_status_line(
+                &mut box_ui,
+                &gettext(app.locale, "No lyrics found for this track."),
+                theme::regular(13.0),
+                Color32::from_gray(210),
+            );
+        }
+    }
+}
+
+fn right_panel_contents(app: &mut App, ui: &mut egui::Ui, centered: bool) {
+    match app.np_tab {
+        NowPlayingTab::Lyrics => fullscreen_contents(app, ui, centered),
+        NowPlayingTab::UpNext => up_next_contents(app, ui),
+        NowPlayingTab::Related => related_contents(app, ui),
+    }
+}
+
+fn up_next_contents(app: &mut App, ui: &mut egui::Ui) {
+    let dark = theme::Palette::dark();
+    let Some(queue) = app.queue.get().cloned() else {
+        widgets::empty_state(
+            ui,
+            &dark,
+            Icon::ListMusic,
+            &gettext(app.locale, "Up next is empty"),
+            &gettext(app.locale, "Queue tracks to see them here."),
+        );
+        return;
+    };
+    let tracks: Vec<_> = queue.queue.into_iter().collect();
+    if tracks.is_empty() {
+        widgets::empty_state(
+            ui,
+            &dark,
+            Icon::ListMusic,
+            &gettext(app.locale, "Up next is empty"),
+            &gettext(app.locale, "No upcoming tracks queued."),
+        );
+        return;
+    }
+    let uris: Arc<[String]> = tracks
+        .iter()
+        .map(|i| i.uri().to_string())
+        .collect::<Vec<_>>()
+        .into();
+    let context = RowContext::Uris(Arc::clone(&uris));
+    crate::autoscroll::show(
+        ui,
+        egui::ScrollArea::vertical()
+            .id_salt("np-up-next-scroll")
+            .auto_shrink([false, false]),
+        egui::Vec2b::new(false, true),
+        |ui| {
+            for (index, item) in tracks.iter().enumerate() {
+                widgets::track_row(
+                    ui,
+                    app,
+                    TrackRow {
+                        index,
+                        number: Some(index + 1),
+                        item,
+                        context: &context,
+                        show_cover: true,
+                        show_album: false,
+                        added_at: None,
+                        added_by: None,
+                        show_added_by: false,
+                        show_plays: false,
+                        compact: true,
+                        thin: false,
+                        shift: 0.0,
+                        picked: false,
+                        picked_songs: &[],
+                        picked_positions: &[],
+                        position: None,
+                    },
+                );
+            }
+        },
+    );
+}
+
+fn related_contents(app: &mut App, ui: &mut egui::Ui) {
+    let dark = theme::Palette::dark();
+    let Some(now) = app.now_playing() else {
+        return;
+    };
+    if !app.radio_pages.contains_key(&now.uri) {
+        app.ensure_loaded(Page::Radio(now.uri.clone()));
+    }
+    let tracks_opt = app
+        .radio_pages
+        .get(&now.uri)
+        .and_then(|p| p.songs.get())
+        .cloned();
+    let Some(tracks) = tracks_opt else {
+        widgets::loading_row(ui, &dark, app.locale);
+        return;
+    };
+    if tracks.is_empty() {
+        widgets::empty_state(
+            ui,
+            &dark,
+            Icon::Radio,
+            &gettext(app.locale, "No related tracks"),
+            &gettext(app.locale, "Try starting song radio from the menu."),
+        );
+        return;
+    }
+    let uris: Arc<[String]> = tracks
+        .iter()
+        .map(|t| t.uri.clone())
+        .collect::<Vec<_>>()
+        .into();
+    let context = RowContext::Uris(Arc::clone(&uris));
+    crate::autoscroll::show(
+        ui,
+        egui::ScrollArea::vertical()
+            .id_salt(("np-related-scroll", &now.uri))
+            .auto_shrink([false, false]),
+        egui::Vec2b::new(false, true),
+        |ui| {
+            for (index, track) in tracks.iter().enumerate() {
+                let item = PlayableItem::Track(track.clone());
+                widgets::track_row(
+                    ui,
+                    app,
+                    TrackRow {
+                        index,
+                        number: None,
+                        item: &item,
+                        context: &context,
+                        show_cover: true,
+                        show_album: false,
+                        added_at: None,
+                        added_by: None,
+                        show_added_by: false,
+                        show_plays: false,
+                        compact: true,
+                        thin: false,
+                        shift: 0.0,
+                        picked: false,
+                        picked_songs: &[],
+                        picked_positions: &[],
+                        position: None,
+                    },
+                );
+            }
+        },
+    );
+}
+
 fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
     let Some(now) = app.now_playing() else {
         return;
@@ -571,20 +1142,10 @@ fn preferred_backdrop_art(small: Option<String>, large: Option<String>) -> Optio
     small.or(large)
 }
 
-/// How bright the brightest of the picture may stay behind the words, so a
-/// white preset reads like the dimmed art does.
-const BACKDROP_GLOW: f32 = 0.2;
-/// The dimming's limits: even a dark preset's sparks stay this far under the
-/// white of the words, and a bright one is never lost altogether.
-const BACKDROP_DIM: std::ops::RangeInclusive<f32> = 0.2..=0.32;
-
-/// How much of the picture's brightness to keep, for one this bright.
 fn backdrop_dim(glow: f32) -> f32 {
     (BACKDROP_GLOW / glow.max(0.01)).clamp(*BACKDROP_DIM.start(), *BACKDROP_DIM.end())
 }
 
-/// MilkDrop filling `rect`, dimmed so the words stay clear whatever it draws.
-/// `false` leaves the art: there is no picture yet, or none to be had.
 #[cfg(feature = "milkdrop")]
 fn milkdrop_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     use crate::milkdrop::pane::{Picture, UV};
@@ -596,9 +1157,8 @@ fn milkdrop_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     let picture = app.milkdrop_picture(&ctx, [pixels.x, pixels.y]);
     let Picture::Frame(texture) = picture else {
         if picture == Picture::Waiting {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else {
-            // No MilkDrop to be had: as if the art was never clicked.
             app.actions.push(Action::LeaveImmersive);
         }
         return false;
@@ -619,9 +1179,6 @@ fn milkdrop_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     true
 }
 
-/// MilkDrop alone, edge to edge and at full brightness, under the root of the
-/// window so that the player bar comes and goes over it without resizing it.
-/// Returns whether the controls show.
 #[cfg(feature = "milkdrop")]
 pub fn immersive(app: &mut App, ui: &mut egui::Ui) -> bool {
     use crate::milkdrop::pane::{Picture, UV};
@@ -633,7 +1190,7 @@ pub fn immersive(app: &mut App, ui: &mut egui::Ui) -> bool {
         Picture::Frame(texture) => {
             ui.painter().image(texture, rect, UV, Color32::WHITE);
         }
-        Picture::Waiting => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+        Picture::Waiting => ctx.request_repaint_after(Duration::from_millis(100)),
         Picture::None => app.actions.push(Action::LeaveImmersive),
     }
     if app.now_playing().is_some_and(|now| now.playing) {
@@ -643,14 +1200,12 @@ pub fn immersive(app: &mut App, ui: &mut egui::Ui) -> bool {
     let now = ctx.input(|input| input.time);
     let left = app.immersive_controls(moved, now);
     match left {
-        Some(left) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(left)),
+        Some(left) => ctx.request_repaint_after(Duration::from_secs_f64(left)),
         None => ctx.set_cursor_icon(egui::CursorIcon::None),
     }
     left.is_some()
 }
 
-/// Everything in immersive mode that is not a control: any click there brings
-/// the view back.
 #[cfg(feature = "milkdrop")]
 pub fn immersive_click(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
@@ -666,7 +1221,6 @@ pub fn immersive_click(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-/// The cover is the way into immersive mode, if there is MilkDrop to go to.
 fn cover_opens_immersive(app: &mut App, ui: &egui::Ui, cover: Rect, art: bool) {
     #[cfg(feature = "milkdrop")]
     if art
@@ -721,45 +1275,6 @@ fn cover_uv(view: egui::Vec2, image: egui::Vec2) -> Rect {
     Rect::from_center_size(pos2(0.5, 0.5), size)
 }
 
-fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
-    let palette = theme::Palette::dark();
-    ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            gettext(app.locale, "Lyrics"),
-            theme::bold(18.0),
-            palette.text,
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::icon_button(
-                ui,
-                Icon::Shrink,
-                18.0,
-                palette.text,
-                palette.text,
-                &gettext(app.locale, "Leave full screen (Esc)"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::SetLyricsFullscreen(false));
-            }
-            let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
-            if loaded
-                && !app.lyrics_following
-                && theme::pill_button(
-                    ui,
-                    &palette,
-                    &pgettext(app.locale, "lyrics", "Follow"),
-                    false,
-                )
-                .clicked()
-            {
-                app.actions.push(Action::FollowLyrics);
-            }
-        });
-    });
-}
-
 fn track_heading(app: &mut App, ui: &mut egui::Ui) {
     if let Some(now) = app.now_playing() {
         ui.horizontal(|ui| {
@@ -798,7 +1313,7 @@ fn track_heading(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
+fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui, centered: bool) {
     let palette = theme::Palette::dark();
     let Some(now) = app.now_playing() else {
         widgets::empty_state(
@@ -810,196 +1325,87 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     };
-    let lyrics = match &app.lyrics {
-        Loadable::NotLoaded | Loadable::Loading => {
-            widgets::loading_row(ui, &palette, app.locale);
-            return;
+
+    let source: Option<LyricsSource> = app.active_lyrics_source().cloned().or_else(|| {
+        if let Loadable::Loaded(Some(legacy)) = &app.lyrics {
+            LyricsSource::from_legacy(LyricsProvider::Lrclib, legacy)
+        } else {
+            None
         }
-        Loadable::Failed(error) => {
-            let message = gettext(
-                app.locale,
-                // Translators: Keep {error} unchanged. It is the original failure detail.
-                "Couldn't fetch the lyrics: {error}",
-            )
-            .replace("{error}", error);
-            ui.add_space(8.0);
-            theme::text(ui, message, theme::regular(13.0), palette.text);
-            ui.add_space(8.0);
-            if theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false).clicked()
-            {
-                app.actions.push(Action::RetryLyrics);
+    });
+
+    let Some(src) = source else {
+        match &app.lyrics {
+            Loadable::NotLoaded | Loadable::Loading => {
+                widgets::loading_row(ui, &palette, app.locale);
             }
-            return;
+            Loadable::Failed(error) => {
+                let message = gettext(app.locale, "Couldn't fetch the lyrics: {error}")
+                    .replace("{error}", error);
+                ui.add_space(8.0);
+                theme::text(ui, message, theme::regular(13.0), palette.text);
+                ui.add_space(8.0);
+                if theme::pill_button(ui, &palette, &gettext(app.locale, "Try again"), false)
+                    .clicked()
+                {
+                    app.actions.push(Action::RetryLyrics);
+                }
+            }
+            Loadable::Loaded(None) => {
+                widgets::empty_state(
+                    ui,
+                    &palette,
+                    Icon::Mic,
+                    &gettext(app.locale, "No lyrics"),
+                    &gettext(app.locale, "No lyrics found for this track."),
+                );
+            }
+            Loadable::Loaded(Some(l)) if l.instrumental => {
+                widgets::empty_state(
+                    ui,
+                    &palette,
+                    Icon::Music,
+                    &gettext(app.locale, "Instrumental"),
+                    &gettext(app.locale, "No timed lyrics for this track."),
+                );
+            }
+            Loadable::Loaded(Some(_)) => {}
         }
-        Loadable::Loaded(None) => {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::Mic,
-                &gettext(app.locale, "No lyrics"),
-                &gettext(app.locale, "No lyrics found for this track."),
-            );
-            return;
-        }
-        Loadable::Loaded(Some(lyrics)) if lyrics.instrumental => {
-            widgets::empty_state(
-                ui,
-                &palette,
-                Icon::Music,
-                &gettext(app.locale, "Instrumental"),
-                &gettext(app.locale, "No timed lyrics for this track."),
-            );
-            return;
-        }
-        Loadable::Loaded(Some(lyrics)) => lyrics.clone(),
+        return;
     };
 
-    let active = lyrics.active_line(now.position_ms);
-    // A Follow click resets the remembered line after drawing. Other frames
-    // record the shown line before any line-click action restores following.
-    if !app
-        .actions
-        .iter()
-        .any(|action| matches!(action, Action::FollowLyrics))
-    {
-        app.actions.push(Action::LyricsLineShown(active));
-    }
     let viewport = ui.available_rect_before_wrap();
-    let manual_scroll = ui.rect_contains_pointer(viewport)
-        && ui.input(|input| {
-            input.smooth_scroll_delta.y != 0.0
-                || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
-        });
-    let following = app.lyrics_following && !manual_scroll;
-    let follow = following && app.lyrics_line_shown != Some(active);
-    let animation = crate::motion::scroll(ui.ctx(), 0.45);
-    let size = (ui.available_width() * 0.046).clamp(28.0, 42.0);
-    // The line being sung takes the theme's accent, though the view is
-    // always dark, and grows; each line wraps
-    // for its full size all along, so growing can't rewrap its words.
-    // A line takes 300 ms to light up or fade.
-    // A moving picture asks more of the quiet lines than a still one.
-    let quiet = palette
-        .text
-        .gamma_multiply(if app.milkdrop_behind_lyrics() {
-            0.62
-        } else {
-            0.42
-        });
-    ui.spacing_mut().scroll.fade.strength = 0.0;
-    egui::ScrollArea::vertical()
-        .id_salt(("fullscreen-lyrics-scroll", &now.uri))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // Before the first line there is nothing to highlight, so the
-            // panel sits at the top rather than wherever it was left.
-            if follow && lyrics.synced && active.is_none() {
-                let top = ui.cursor().min;
-                ui.scroll_to_rect_animation(
-                    egui::Rect::from_min_size(top, egui::vec2(1.0, 1.0)),
-                    Some(Align::Min),
-                    animation,
-                );
-            }
-            // Room for the first line to sit where a sung line sits, and for
-            // the last to rise to it.
-            let (padding, below) = if lyrics.synced {
-                (
-                    (viewport.height() * SUNG_LINE_AT - size).max(12.0),
-                    viewport.height() * (1.0 - SUNG_LINE_AT),
-                )
-            } else {
-                (12.0, 60.0)
-            };
-            ui.add_space(padding);
-            for (index, line) in lyrics.lines.iter().enumerate() {
-                let is_active = active == Some(index);
-                let lit = ui.ctx().animate_bool_with_time(
-                    egui::Id::new("lyric-line").with(("fullscreen", &now.uri, index)),
-                    is_active,
-                    crate::motion::seconds(ui.ctx(), 0.3),
-                );
-                let color = if lyrics.synced {
-                    blend(quiet, app.palette.accent, lit)
-                } else {
-                    palette.text
-                };
-                let grown = if lyrics.synced {
-                    1.0 + (SUNG_LINE_GROWTH - 1.0) * lit
-                } else {
-                    1.0
-                };
-                let wrap = ui.available_width() / SUNG_LINE_GROWTH * grown;
-                let font = theme::bold(size * grown);
-                // A timed line with no words is the band playing on.
-                let text = if line.text.is_empty() && lyrics.synced {
-                    "\u{266a}"
-                } else {
-                    line.text.as_str()
-                };
-                // Untimed words have nowhere to jump to, but a click on them
-                // is still on a line, so it must not reach the backdrop.
-                let sense = Sense::click();
-                let galley =
-                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
-                let center = ui.cursor().top() + galley.size().y * 0.5;
-                let edge = ((center - viewport.top()).min(viewport.bottom() - center)
-                    / (size * 2.0))
-                    .clamp(0.0, 1.0);
-                let response = ui
-                    .scope(|ui| {
-                        ui.multiply_opacity(edge * edge * (3.0 - 2.0 * edge));
-                        ui.add(egui::Label::new(galley).sense(sense))
-                    })
-                    .inner;
-                let rect = response.rect;
-                if lyrics.synced
-                    && response.clicked()
-                    && let Some(at_ms) = line.at_ms
-                {
-                    app.actions.push(Action::Seek(at_ms));
-                    app.actions.push(Action::FollowLyrics);
-                }
-                if is_active && follow {
-                    show_sung_line(ui, rect, Some(animation));
-                }
-                ui.add_space(27.0);
-            }
-            // Words without timing can only be followed by the clock: sit
-            // at the part of the text the song is probably at.
-            if following && !lyrics.synced && now.duration_ms > 0 {
-                let fraction =
-                    (f64::from(now.position_ms) / f64::from(now.duration_ms)).clamp(0.0, 1.0);
-                let content = ui.min_rect();
-                let y = content.top() + content.height() * fraction as f32;
-                ui.scroll_to_rect_animation(
-                    egui::Rect::from_min_max(
-                        egui::pos2(content.left(), y),
-                        egui::pos2(content.right(), y + 1.0),
-                    ),
-                    Some(Align::Center),
-                    animation,
-                );
-            }
-            ui.add_space(below.max(60.0));
-        });
-    // Scrolling by hand means the reader wants to look elsewhere; the
-    // Follow button in the header picks the song back up.
-    if manual_scroll && app.lyrics_following {
+    let frame = KaraokeFrame {
+        source: &src,
+        track_uri: &now.uri,
+        playing: now.playing,
+        pos_ms: i64::from(now.position_ms) + i64::from(app.lyrics_offset_ms),
+        now: ui.input(|i| i.time),
+        rect: viewport,
+        centered,
+        following: app.lyrics_following,
+        show_translation: app.lyrics_show_translation,
+        show_romanization: app.lyrics_show_romanization,
+    };
+    let out = app.karaoke_view.show(ui, frame);
+
+    if let Some(seek_ms) = out.seek_ms {
+        app.actions.push(Action::Seek(seek_ms));
+        app.actions.push(Action::FollowLyrics);
+    }
+    if out.pause_follow && app.lyrics_following {
         app.actions.push(Action::PauseLyricsFollow);
     }
-    if now.playing
-        && lyrics.synced
-        && let Some(next) = lyrics
-            .lines
-            .iter()
-            .filter_map(|line| line.at_ms)
-            .find(|at| *at > now.position_ms)
-    {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(u64::from(
-                next - now.position_ms,
-            )));
+    if !app.actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::FollowLyrics | Action::SetLyricsFullscreen(false)
+        )
+    }) {
+        app.actions.push(Action::LyricsLineShown(out.active_line));
+    }
+    if now.playing || out.animating {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 }
 
@@ -1033,8 +1439,6 @@ mod tests {
         assert_eq!(fullscreen_content_width(2_000.0), 960.0);
     }
 
-    /// A white picture ends up as dark as the dimmed art, and full white
-    /// words on it above WCAG's 7:1.
     #[test]
     fn white_is_dimmed_until_the_words_read_on_it() {
         let dim = super::backdrop_dim(1.0);

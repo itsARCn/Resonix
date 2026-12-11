@@ -7,6 +7,7 @@ pub mod collection;
 mod dialogs;
 pub mod downloads;
 pub mod home;
+pub mod karaoke;
 mod keys;
 pub mod library;
 pub mod login;
@@ -89,7 +90,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     player_bar::show(app, ui);
-    if app.lyrics_fullscreen.is_some() {
+    if app.lyrics_fullscreen.is_some() || app.show_lyrics_panel {
         lyrics::fullscreen(app, ui);
     } else {
         if app.settings.sidebar_visible {
@@ -97,9 +98,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         if app.show_queue_panel {
             queue::side_panel(app, ui);
-        }
-        if app.show_lyrics_panel {
-            lyrics::side_panel(app, ui);
         }
         central(app, ui);
     }
@@ -140,7 +138,7 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
     if crate::window::fixed_size() {
         return;
     }
-    let panels = app.lyrics_fullscreen.is_none();
+    let panels = app.lyrics_fullscreen.is_none() && !app.show_lyrics_panel;
     let width = main_min_width(
         topbar::least_width(ctx),
         panels && app.settings.sidebar_visible,

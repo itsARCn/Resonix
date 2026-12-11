@@ -688,6 +688,17 @@ pub struct App {
     lyrics_retry_at: Option<Instant>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
+    /// All available lyrics providers for the active track.
+    pub lyrics_sources: Vec<crate::lyrics::LyricsSource>,
+    /// Selected provider override for the current track.
+    pub lyrics_source: Option<crate::lyrics::LyricsProvider>,
+    pub lyrics_show_translation: bool,
+    pub lyrics_show_romanization: bool,
+    pub lyrics_offset_ms: i32,
+    pub lyrics_extras_loading: bool,
+    lyrics_extras_requested_for: Option<(String, crate::lyrics::LyricsProvider, bool, bool)>,
+    pub np_tab: NowPlayingTab,
+    pub karaoke_view: crate::ui::karaoke::KaraokeView,
     /// Whether the panel follows the current line. Manual scrolling disables
     /// it until Follow is used or the track changes.
     pub lyrics_following: bool,
@@ -1432,6 +1443,15 @@ impl App {
             lyrics_retries: 0,
             lyrics_retry_at: None,
             lyrics: Loadable::NotLoaded,
+            lyrics_sources: Vec::new(),
+            lyrics_source: None,
+            lyrics_show_translation: false,
+            lyrics_show_romanization: false,
+            lyrics_offset_ms: 0,
+            lyrics_extras_loading: false,
+            lyrics_extras_requested_for: None,
+            np_tab: NowPlayingTab::default(),
+            karaoke_view: crate::ui::karaoke::KaraokeView::default(),
             lyrics_following: true,
             lyrics_line_shown: None,
             show_devices: false,
@@ -3096,6 +3116,41 @@ impl App {
                         };
                     }
                 }
+                Event::LyricsSources { uri, sources } => {
+                    if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
+                        self.lyrics_sources = sources;
+                        self.lyrics_source = self.lyrics_sources.first().map(|s| s.provider);
+                        self.request_lyrics_extras_if_needed();
+                    }
+                }
+                Event::LyricsExtras {
+                    uri,
+                    provider,
+                    trans,
+                    roman,
+                } => {
+                    if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
+                        self.lyrics_extras_loading = false;
+                        if let Some(src) = self
+                            .lyrics_sources
+                            .iter_mut()
+                            .find(|s| s.provider == provider)
+                        {
+                            for (i, line) in src.lines.iter_mut().enumerate() {
+                                if line.translation.is_none()
+                                    && let Some(t) = trans.get(i).and_then(|x| x.clone())
+                                {
+                                    line.translation = Some(t);
+                                }
+                                if line.romanization.is_none()
+                                    && let Some(r) = roman.get(i).and_then(|x| x.clone())
+                                {
+                                    line.romanization = Some(r);
+                                }
+                            }
+                        }
+                    }
+                }
                 Event::PlaylistCache {
                     account_id,
                     id,
@@ -4575,6 +4630,11 @@ impl App {
         if self.lyrics_uri.as_deref() != Some(now.uri.as_str()) {
             self.lyrics_retries = 0;
             self.lyrics_retry_at = None;
+            self.lyrics_sources.clear();
+            self.lyrics_source = None;
+            self.lyrics_offset_ms = 0;
+            self.lyrics_extras_loading = false;
+            self.lyrics_extras_requested_for = None;
         }
         self.lyrics_uri = Some(now.uri.clone());
         self.lyrics_following = true;
@@ -4599,6 +4659,56 @@ impl App {
             },
             local_file,
         })));
+    }
+
+    pub fn active_lyrics_source(&self) -> Option<&crate::lyrics::LyricsSource> {
+        if let Some(selected) = self.lyrics_source
+            && let Some(found) = self.lyrics_sources.iter().find(|s| s.provider == selected)
+        {
+            return Some(found);
+        }
+        self.lyrics_sources.first()
+    }
+
+    pub fn request_lyrics_extras_if_needed(&mut self) {
+        let want_trans = self.lyrics_show_translation;
+        let want_roman = self.lyrics_show_romanization;
+        if !want_trans && !want_roman {
+            return;
+        }
+        let Some(uri) = self.lyrics_uri.clone() else {
+            return;
+        };
+        let Some(src) = self.active_lyrics_source().cloned() else {
+            return;
+        };
+        let need_trans = want_trans && src.lines.iter().any(|l| l.translation.is_none());
+        let need_roman = want_roman && src.lines.iter().any(|l| l.romanization.is_none());
+        if !need_trans && !need_roman {
+            return;
+        }
+        let sig = (uri.clone(), src.provider, want_trans, want_roman);
+        if self.lyrics_extras_requested_for.as_ref() == Some(&sig) {
+            return;
+        }
+        self.lyrics_extras_requested_for = Some(sig);
+        self.lyrics_extras_loading = true;
+        let lines: Vec<String> = src.lines.iter().map(|l| l.text.clone()).collect();
+        let target_lang = self
+            .locale
+            .tag()
+            .split('-')
+            .next()
+            .unwrap_or("en")
+            .to_string();
+        self.backend.send(Command::LyricsExtras {
+            uri,
+            provider: src.provider,
+            lines,
+            target_lang,
+            want_trans: need_trans,
+            want_roman: need_roman,
+        });
     }
 
     /// Pushes the Winamp window's always-on-top level to the live window.
@@ -4845,6 +4955,7 @@ impl App {
             self.evict_stale_pages();
         }
         self.sync_skin(ctx);
+        self.karaoke_view.release_hidden(ctx.cumulative_pass_nr());
         self.retry_lyrics_when_due(Instant::now());
         if let Some(at) = self.lyrics_retry_at {
             ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
@@ -13848,18 +13959,58 @@ impl App {
             Action::LyricsLineShown(line) => {
                 // Escape or navigation may already have left the view earlier
                 // in this frame. The returning panel still needs to reposition.
-                if self.lyrics_fullscreen.is_some() {
+                if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
                     self.lyrics_line_shown = Some(line);
                 }
             }
             Action::FollowLyrics => {
                 self.lyrics_following = true;
                 self.lyrics_line_shown = None;
+                self.karaoke_view.jump_to_current();
             }
             Action::PauseLyricsFollow => self.lyrics_following = false,
             Action::RetryLyrics => {
                 self.lyrics_retries = 0;
                 self.request_lyrics();
+            }
+            Action::SetLyricsSource(provider) => {
+                self.lyrics_source = Some(provider);
+                self.lyrics_line_shown = None;
+                self.lyrics_following = true;
+                self.karaoke_view.jump_to_current();
+                if let Some(src) = self.lyrics_sources.iter().find(|s| s.provider == provider) {
+                    self.lyrics = Loadable::Loaded(Some(src.to_legacy_lyrics()));
+                }
+                self.request_lyrics_extras_if_needed();
+            }
+            Action::ToggleLyricsTranslation => {
+                self.lyrics_show_translation = !self.lyrics_show_translation;
+                self.request_lyrics_extras_if_needed();
+            }
+            Action::ToggleLyricsRomanization => {
+                self.lyrics_show_romanization = !self.lyrics_show_romanization;
+                self.request_lyrics_extras_if_needed();
+            }
+            Action::ShiftLyricsTiming(delta_ms) => {
+                if delta_ms == 0 {
+                    self.lyrics_offset_ms = 0;
+                } else {
+                    self.lyrics_offset_ms =
+                        (self.lyrics_offset_ms + delta_ms).clamp(-15_000, 15_000);
+                }
+                self.lyrics_line_shown = None;
+                self.karaoke_view.jump_to_current();
+            }
+            Action::SetNowPlayingTab(tab) => {
+                self.np_tab = tab;
+                if tab == NowPlayingTab::Related
+                    && let Some(now) = self.now_playing()
+                {
+                    let seed = now.uri.clone();
+                    if !self.radio_pages.contains_key(&seed) {
+                        self.ensure_loaded(Page::Radio(seed));
+                    }
+                }
             }
             Action::ToggleDevicesPopup => {
                 self.show_devices = !self.show_devices;
@@ -16519,7 +16670,7 @@ mod tests {
         app.attach(&ctx);
         crate::demo::populate(&mut app);
         app.settings.sidebar_visible = true;
-        app.show_lyrics_panel = true;
+        app.show_queue_panel = true;
 
         let panels = draw(&ctx, &mut app, false).expect("the panels raise the minimum");
         assert!(panels > crate::window::MAIN_MIN_SIZE[0], "{panels}");

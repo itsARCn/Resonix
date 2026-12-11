@@ -1189,6 +1189,14 @@ pub struct DownloadsLibrary {
     pub all_track_ids: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NowPlayingTab {
+    #[default]
+    Lyrics,
+    UpNext,
+    Related,
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     Open(Page),
@@ -1441,6 +1449,11 @@ pub enum Action {
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,
+    SetLyricsSource(crate::lyrics::LyricsProvider),
+    ToggleLyricsTranslation,
+    ToggleLyricsRomanization,
+    ShiftLyricsTiming(i32),
+    SetNowPlayingTab(NowPlayingTab),
     ToggleDevicesPopup,
     /// Ask GitHub for the latest release and report the result to the user.
     CheckForUpdates,
