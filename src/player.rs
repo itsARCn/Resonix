@@ -1611,7 +1611,7 @@ fn local_track_from_yt(t: &YtTrack) -> LocalTrack {
 }
 
 fn cached_audio_path(cache_dir: &Path, video_id: &str) -> Option<PathBuf> {
-    for ext in ["m4a", "mp3", "flac", "wav", "ogg"] {
+    for ext in ["m4a", "aac", "mp3", "flac", "wav", "ogg"] {
         let candidate = cache_dir.join(format!("{video_id}.{ext}"));
         if candidate.exists() {
             return Some(candidate);
@@ -1692,14 +1692,31 @@ async fn prepare_audio_track(
         tokio::task::spawn_blocking(move || prune_cache_dir(&dir, &keep, limit));
     }
 
-    // 3. Primary path: pure-Rust InnerTube resolution + progressive .m4a streaming into disk cache.
-    if let Ok(stream) = innertube.resolve_stream(&video_id).await {
+    // 3. Primary path: pure-Rust InnerTube resolution + progressive .m4a streaming
+    // with automatic alternate-host swap and URL refresh on HTTP 401/403/404/410.
+    // On networks hit by YouTube's 1 MiB 403 experiment, go straight to HLS audio.
+    if !innertube.prefers_hls()
+        && let Ok(stream) = innertube.resolve_stream(&video_id).await
+    {
         let tmp_part = cache_dir.join(format!(".{video_id}.{track_gen}.part"));
-        match stream_cache::start_progressive_download(
+        let it_refresh = Arc::clone(innertube);
+        let vid_refresh = video_id.clone();
+        let refresh: stream_cache::StreamRefresh = Arc::new(move || {
+            let it = Arc::clone(&it_refresh);
+            let vid = vid_refresh.clone();
+            Box::pin(async move { it.resolve_stream_fresh(&vid).await })
+        });
+        let it_403 = Arc::clone(innertube);
+        let on_403: stream_cache::OnPersistent403 = Arc::new(move || {
+            it_403.mark_file_streams_403();
+        });
+        match stream_cache::start_progressive_download_with_recovery(
             innertube.http().clone(),
             stream,
             tmp_part,
             persist_cache.then_some(final_m4a),
+            Some(refresh),
+            Some(on_403),
         )
         .await
         {
@@ -1709,9 +1726,34 @@ async fn prepare_audio_track(
             }
             Err(err) => {
                 log::debug!(
-                    "Progressive InnerTube stream failed for {video_id}, falling back to yt-dlp: {err}"
+                    "Progressive InnerTube stream failed for {video_id}, trying HLS audio: {err}"
                 );
                 innertube.invalidate_stream(&video_id);
+            }
+        }
+    }
+
+    // 3b. Pure-Rust HLS AAC-LC (itag 234) fallback: bypasses YouTube's 1 MiB 403
+    // cutoff on progressive visionOS file URLs without spawning yt-dlp.
+    if let Ok(hls) = innertube.resolve_hls_audio(&video_id).await {
+        let tmp_part = cache_dir.join(format!(".{video_id}.{track_gen}.hls.part"));
+        let final_aac = cache_dir.join(format!("{video_id}.aac"));
+        match stream_cache::start_progressive_hls_download(
+            innertube.http().clone(),
+            hls,
+            tmp_part,
+            persist_cache.then_some(final_aac),
+        )
+        .await
+        {
+            Ok((reader, handle)) => {
+                *stream_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+                return Ok((local_track, AudioSource::Progressive(reader)));
+            }
+            Err(err) => {
+                log::debug!(
+                    "HLS InnerTube stream failed for {video_id}, falling back to yt-dlp: {err}"
+                );
             }
         }
     }

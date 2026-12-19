@@ -3,18 +3,29 @@
 //! waiting for a whole-track subprocess download and `ffmpeg` transcode.
 
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use super::error::AppError;
-use super::innertube::YtmAudioStream;
+use super::innertube::{YtmAudioStream, YtmHlsStream, second_host};
 
 const CHUNK_BYTES: u64 = 512 * 1024;
 const READY_BYTES: u64 = 256 * 1024;
+const HLS_READY_BYTES: u64 = 64 * 1024;
 const MAX_CHUNK_ATTEMPTS: usize = 3;
+const MAX_URL_REFRESHES: usize = 2;
+
+pub type StreamRefresh = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<YtmAudioStream, AppError>> + Send>>
+        + Send
+        + Sync,
+>;
+pub type OnPersistent403 = Arc<dyn Fn() + Send + Sync>;
 
 struct StreamShared {
     downloaded: AtomicU64,
@@ -308,6 +319,20 @@ pub async fn start_progressive_download(
     tmp_part: PathBuf,
     final_cache: Option<PathBuf>,
 ) -> Result<(ProgressiveAudioReader, ProgressiveHandle), AppError> {
+    start_progressive_download_with_recovery(http, stream, tmp_part, final_cache, None, None).await
+}
+
+/// Same as [`start_progressive_download`], with automatic alternate-host swap
+/// and InnerTube URL refresh on HTTP 401/403/404/410 plus a callback when 403
+/// persists past refreshes (so callers can switch the network to HLS audio).
+pub async fn start_progressive_download_with_recovery(
+    http: reqwest::Client,
+    stream: YtmAudioStream,
+    tmp_part: PathBuf,
+    final_cache: Option<PathBuf>,
+    refresh: Option<StreamRefresh>,
+    on_persistent_403: Option<OnPersistent403>,
+) -> Result<(ProgressiveAudioReader, ProgressiveHandle), AppError> {
     if let Some(parent) = tmp_part.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -332,7 +357,17 @@ pub async fn start_progressive_download(
     let final_bg = final_cache.clone();
     let cleanup_tmp_on_drop = final_cache.is_none();
     let task = tokio::spawn(async move {
-        let res = download_loop(&http, &stream, &mut writer, &shared_bg).await;
+        let mut noop = |_dl: u64, _total: u64| {};
+        let res = download_loop_with_recovery(
+            &http,
+            &stream,
+            &mut writer,
+            &shared_bg,
+            refresh,
+            on_persistent_403,
+            &mut noop,
+        )
+        .await;
         drop(writer);
         match res {
             Ok(()) if !shared_bg.aborted.load(Ordering::Acquire) => {
@@ -447,14 +482,340 @@ pub async fn download_to_file_with_progress(
     }
 }
 
-async fn download_loop(
+/// Starts progressive downloading for an HLS AAC-LC audio playlist (`itag 234`),
+/// stripping ID3/MPEG-TS wrappers into raw ADTS AAC bytes readable by Symphonia.
+pub async fn start_progressive_hls_download(
+    http: reqwest::Client,
+    stream: YtmHlsStream,
+    tmp_part: PathBuf,
+    final_cache: Option<PathBuf>,
+) -> Result<(ProgressiveAudioReader, ProgressiveHandle), AppError> {
+    if let Some(parent) = tmp_part.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if let Some(final_path) = final_cache.as_deref()
+        && let Some(parent) = final_path.parent()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let mut writer = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_part)?;
+
+    let shared = Arc::new(StreamShared::new(0));
+    let reader = ProgressiveAudioReader::open(&tmp_part, final_cache.clone(), Arc::clone(&shared))?;
+
+    let shared_bg = Arc::clone(&shared);
+    let part_bg = tmp_part.clone();
+    let final_bg = final_cache.clone();
+    let cleanup_tmp_on_drop = final_cache.is_none();
+    let task = tokio::spawn(async move {
+        let res = download_hls_loop(&http, &stream, &mut writer, &shared_bg).await;
+        drop(writer);
+        match res {
+            Ok(()) if !shared_bg.aborted.load(Ordering::Acquire) => {
+                if let Some(final_path) = final_bg {
+                    let _ = promote_completed_part(&part_bg, &final_path);
+                }
+                shared_bg.finished.store(true, Ordering::Release);
+                shared_bg.cond.notify_all();
+            }
+            Ok(()) => {
+                shared_bg.finished.store(true, Ordering::Release);
+                shared_bg.cond.notify_all();
+                let _ = std::fs::remove_file(&part_bg);
+            }
+            Err(err) => {
+                shared_bg.fail(err);
+                let _ = std::fs::remove_file(&part_bg);
+            }
+        }
+    });
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(err) = shared
+                .error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .cloned()
+            {
+                return Err(AppError::Extraction(err));
+            }
+            let dl = shared.downloaded.load(Ordering::Acquire);
+            let done = shared.finished.load(Ordering::Acquire);
+            if dl >= HLS_READY_BYTES || (done && dl > 0) {
+                return Ok(());
+            }
+            if done && dl == 0 {
+                return Err(AppError::Extraction(
+                    "HLS audio stream returned no data".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(())) => Ok((
+            reader,
+            ProgressiveHandle {
+                shared,
+                task,
+                tmp_path: tmp_part,
+                cleanup_tmp_on_drop,
+            },
+        )),
+        Ok(Err(e)) => {
+            shared.abort();
+            task.abort();
+            let _ = tokio::fs::remove_file(&tmp_part).await;
+            Err(e)
+        }
+        Err(_) => {
+            shared.abort();
+            task.abort();
+            let _ = tokio::fs::remove_file(&tmp_part).await;
+            Err(AppError::Extraction(
+                "Timed out waiting for initial HLS audio bytes".into(),
+            ))
+        }
+    }
+}
+
+async fn download_hls_loop(
     http: &reqwest::Client,
-    stream: &YtmAudioStream,
+    stream: &YtmHlsStream,
     writer: &mut File,
     shared: &StreamShared,
 ) -> Result<(), String> {
-    let mut noop = |_dl: u64, _total: u64| {};
-    download_loop_with_callback(http, stream, writer, shared, &mut noop).await
+    let mut offset = 0u64;
+    for (_, seg_url) in &stream.segments {
+        if shared.aborted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut cur_url = seg_url.clone();
+        let mut tried_alt = false;
+        let mut raw_bytes = None;
+        let mut last_err = String::new();
+
+        for attempt in 0..MAX_CHUNK_ATTEMPTS {
+            if shared.aborted.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match http
+                .get(&cur_url)
+                .header("User-Agent", &stream.user_agent)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if matches!(status.as_u16(), 401 | 403 | 404 | 410)
+                        && !tried_alt
+                        && let Some(alt) = second_host(&cur_url)
+                    {
+                        log::info!("HLS segment returned HTTP {status}, trying alternate host");
+                        cur_url = alt;
+                        tried_alt = true;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        last_err = format!("YouTube HLS CDN returned HTTP {status}");
+                        if status == reqwest::StatusCode::FORBIDDEN
+                            || status == reqwest::StatusCode::NOT_FOUND
+                        {
+                            break;
+                        }
+                        if attempt + 1 < MAX_CHUNK_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        continue;
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("HLS segment read failed: {e}"))?;
+                    raw_bytes = Some(bytes);
+                    break;
+                }
+                Err(err) => {
+                    last_err = format!("HLS segment request failed: {err}");
+                    if !tried_alt && let Some(alt) = second_host(&cur_url) {
+                        cur_url = alt;
+                        tried_alt = true;
+                        continue;
+                    }
+                    if attempt + 1 < MAX_CHUNK_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                }
+            }
+        }
+
+        let Some(data) = raw_bytes else {
+            return Err(if last_err.is_empty() {
+                "Failed to fetch HLS audio segment".to_string()
+            } else {
+                last_err
+            });
+        };
+
+        let audio = extract_hls_audio_bytes(&data)?;
+        if !audio.is_empty() {
+            writer.write_all(&audio).map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            offset += audio.len() as u64;
+            shared.downloaded.store(offset, Ordering::Release);
+            shared.cond.notify_all();
+        }
+    }
+
+    shared.total_len.store(offset, Ordering::Release);
+    shared.cond.notify_all();
+    Ok(())
+}
+
+/// Extracts raw ADTS AAC bytes from either Apple packed audio (optional ID3
+/// timestamp header + ADTS frames) or 188-byte MPEG-TS packets.
+fn extract_hls_audio_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if data[0] == 0x47 && data.len() >= 188 {
+        return unpack_ts_adts(data);
+    }
+    let start = strip_id3_header(data);
+    Ok(data[start..].to_vec())
+}
+
+fn strip_id3_header(data: &[u8]) -> usize {
+    if data.len() < 10 || &data[..3] != b"ID3" {
+        return 0;
+    }
+    let size = data[6..10]
+        .iter()
+        .fold(0usize, |n, &b| (n << 7) | (b & 0x7F) as usize);
+    let footer = if data[5] & 0x10 != 0 { 10 } else { 0 };
+    (10 + size + footer).min(data.len())
+}
+
+/// Minimal pure-Rust MPEG-TS ADTS AAC extractor (zero extra crates).
+/// Discovers the PAT -> PMT -> ADTS (`stream_type == 0x0F`) audio PID and
+/// concatenates its PES payloads.
+fn unpack_ts_adts(segment: &[u8]) -> Result<Vec<u8>, String> {
+    let (packets, remainder) = segment.as_chunks::<188>();
+    if packets.is_empty() || !remainder.is_empty() {
+        return Err("invalid MPEG-TS segment length".into());
+    }
+    let mut pmt_pid: Option<u16> = None;
+    let mut audio_pid: Option<u16> = None;
+    let mut out = Vec::with_capacity(segment.len());
+
+    for pkt in packets {
+        if pkt[0] != 0x47 {
+            return Err("invalid MPEG-TS sync byte".into());
+        }
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc == 0 || afc == 2 {
+            continue;
+        }
+        let mut idx = 4usize;
+        if afc == 3 {
+            let af_len = pkt.get(4).copied().unwrap_or(0) as usize;
+            idx = 5 + af_len;
+        }
+        if idx >= 188 {
+            continue;
+        }
+        let payload = &pkt[idx..];
+
+        if pid == 0 && pmt_pid.is_none() {
+            let start = if pusi {
+                1 + payload.first().copied().unwrap_or(0) as usize
+            } else {
+                0
+            };
+            if let Some(sec) = payload.get(start..)
+                && sec.len() >= 12
+                && sec[0] == 0x00
+            {
+                let sec_len = (((sec[1] & 0x0F) as usize) << 8) | (sec[2] as usize);
+                let end = (3 + sec_len).saturating_sub(4).min(sec.len());
+                let mut pos = 8;
+                while pos + 4 <= end {
+                    let prog = u16::from_be_bytes([sec[pos], sec[pos + 1]]);
+                    let candidate = (((sec[pos + 2] & 0x1F) as u16) << 8) | (sec[pos + 3] as u16);
+                    if prog != 0 {
+                        pmt_pid = Some(candidate);
+                        break;
+                    }
+                    pos += 4;
+                }
+            }
+            continue;
+        }
+
+        if pmt_pid == Some(pid) && audio_pid.is_none() {
+            let start = if pusi {
+                1 + payload.first().copied().unwrap_or(0) as usize
+            } else {
+                0
+            };
+            if let Some(sec) = payload.get(start..)
+                && sec.len() >= 12
+                && sec[0] == 0x02
+            {
+                let sec_len = (((sec[1] & 0x0F) as usize) << 8) | (sec[2] as usize);
+                let end = (3 + sec_len).saturating_sub(4).min(sec.len());
+                let info_len = (((sec[10] & 0x0F) as usize) << 8) | (sec[11] as usize);
+                let mut pos = 12 + info_len;
+                while pos + 5 <= end {
+                    let stream_type = sec[pos];
+                    let elem_pid = (((sec[pos + 1] & 0x1F) as u16) << 8) | (sec[pos + 2] as u16);
+                    let es_info_len =
+                        (((sec[pos + 3] & 0x0F) as usize) << 8) | (sec[pos + 4] as usize);
+                    // 0x0F = ISO/IEC 13818-7 AAC with ADTS transport syntax.
+                    if stream_type == 0x0F {
+                        audio_pid = Some(elem_pid);
+                        break;
+                    }
+                    pos += 5 + es_info_len;
+                }
+            }
+            continue;
+        }
+
+        if audio_pid == Some(pid) {
+            if pusi {
+                if payload.len() >= 9
+                    && payload[0] == 0x00
+                    && payload[1] == 0x00
+                    && payload[2] == 0x01
+                {
+                    let pes_hdr_len = payload[8] as usize;
+                    let data_start = 9 + pes_hdr_len;
+                    if data_start < payload.len() {
+                        out.extend_from_slice(&payload[data_start..]);
+                    }
+                }
+            } else {
+                out.extend_from_slice(payload);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err("no ADTS AAC frames in MPEG-TS segment".into());
+    }
+    Ok(out)
 }
 
 async fn download_loop_with_callback(
@@ -464,8 +825,24 @@ async fn download_loop_with_callback(
     shared: &StreamShared,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
+    download_loop_with_recovery(http, stream, writer, shared, None, None, on_progress).await
+}
+
+async fn download_loop_with_recovery(
+    http: &reqwest::Client,
+    stream: &YtmAudioStream,
+    writer: &mut File,
+    shared: &StreamShared,
+    refresh: Option<StreamRefresh>,
+    on_persistent_403: Option<OnPersistent403>,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<(), String> {
     let mut offset = 0u64;
     let mut total = stream.content_length.unwrap_or(0);
+    let mut cur_url = stream.url.clone();
+    let mut cur_ua = stream.user_agent.clone();
+    let mut tried_second_host = false;
+    let mut refreshes_used = 0usize;
 
     loop {
         if shared.aborted.load(Ordering::Acquire) {
@@ -479,14 +856,15 @@ async fn download_loop_with_callback(
 
         let mut chunk_ok = false;
         let mut last_err = String::new();
-        for attempt in 0..MAX_CHUNK_ATTEMPTS {
+        let mut attempt = 0usize;
+        while attempt < MAX_CHUNK_ATTEMPTS {
             if shared.aborted.load(Ordering::Acquire) {
                 return Ok(());
             }
             let range_hdr = format!("bytes={offset}-{end}");
             let req = http
-                .get(&stream.url)
-                .header("User-Agent", &stream.user_agent)
+                .get(&cur_url)
+                .header("User-Agent", &cur_ua)
                 .header("Range", &range_hdr);
             match req.send().await {
                 Ok(mut resp) => {
@@ -497,14 +875,47 @@ async fn download_loop_with_callback(
                         shared.cond.notify_all();
                         return Ok(());
                     }
+                    if matches!(status.as_u16(), 401 | 403 | 404 | 410) {
+                        last_err = format!("YouTube CDN returned HTTP {status}");
+                        if !tried_second_host && let Some(alt) = second_host(&cur_url) {
+                            log::info!(
+                                "YouTube CDN returned HTTP {status} at offset {offset}, trying alternate host"
+                            );
+                            cur_url = alt;
+                            tried_second_host = true;
+                            continue;
+                        }
+                        if refreshes_used < MAX_URL_REFRESHES
+                            && let Some(refresh_fn) = refresh.as_ref()
+                        {
+                            refreshes_used += 1;
+                            if let Ok(fresh) = refresh_fn().await {
+                                log::info!(
+                                    "YouTube CDN URL refreshed after HTTP {status} (attempt {refreshes_used})"
+                                );
+                                cur_url = fresh.url;
+                                cur_ua = fresh.user_agent;
+                                tried_second_host = false;
+                                if total == 0
+                                    && let Some(cl) = fresh.content_length
+                                {
+                                    total = cl;
+                                    shared.total_len.store(total, Ordering::Release);
+                                }
+                                continue;
+                            }
+                        }
+                        if status == reqwest::StatusCode::FORBIDDEN
+                            && let Some(cb) = on_persistent_403.as_ref()
+                        {
+                            cb();
+                        }
+                        break;
+                    }
                     if !status.is_success() {
                         last_err = format!("YouTube CDN returned HTTP {status}");
-                        if status == reqwest::StatusCode::FORBIDDEN
-                            || status == reqwest::StatusCode::NOT_FOUND
-                        {
-                            break;
-                        }
-                        if attempt + 1 < MAX_CHUNK_ATTEMPTS {
+                        attempt += 1;
+                        if attempt < MAX_CHUNK_ATTEMPTS {
                             tokio::time::sleep(Duration::from_millis(150)).await;
                         }
                         continue;
@@ -555,7 +966,13 @@ async fn download_loop_with_callback(
                 }
                 Err(err) => {
                     last_err = format!("Stream request failed: {err}");
-                    if attempt + 1 < MAX_CHUNK_ATTEMPTS {
+                    if !tried_second_host && let Some(alt) = second_host(&cur_url) {
+                        cur_url = alt;
+                        tried_second_host = true;
+                        continue;
+                    }
+                    attempt += 1;
+                    if attempt < MAX_CHUNK_ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(150)).await;
                     }
                 }
@@ -669,5 +1086,24 @@ mod tests {
         reader.read_exact(&mut slice).unwrap();
         assert_eq!(&slice, &payload[500..516]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_id3_skips_tag_and_preserves_adts_payload() {
+        let mut data = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4];
+        let payload = [0xFF, 0xF1, 0x50, 0x80];
+        data.extend_from_slice(&payload);
+        assert_eq!(&data[strip_id3_header(&data)..], &payload);
+        assert_eq!(strip_id3_header(&payload), 0);
+    }
+
+    #[test]
+    fn second_host_swaps_googlevideo_cluster() {
+        let u = "https://rr1---sn-a.googlevideo.com/videoplayback?mn=sn-a%2Csn-b&fvip=3&itag=140";
+        assert_eq!(
+            second_host(u).as_deref(),
+            Some("https://rr3---sn-b.googlevideo.com/videoplayback?mn=sn-a%2Csn-b&fvip=3&itag=140")
+        );
+        assert!(second_host("https://example.com/audio.m4a").is_none());
     }
 }

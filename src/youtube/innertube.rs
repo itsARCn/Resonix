@@ -72,10 +72,22 @@ impl YtmAudioStream {
     }
 }
 
+/// AAC-LC audio stream as HLS segments (`itag 234`), used when YouTube cuts
+/// progressive `VISIONOS` file URLs off past 1 MiB with HTTP 403.
+#[derive(Debug, Clone)]
+pub struct YtmHlsStream {
+    pub segments: Vec<(f64, String)>,
+    pub user_agent: String,
+    pub duration_ms: u64,
+}
+
+const HLS_PREFER_DURATION: Duration = Duration::from_secs(30 * 60);
+
 pub struct InnerTubeClient {
     http: reqwest::Client,
     stream_cache: Mutex<HashMap<String, YtmAudioStream>>,
     visitor_data: Mutex<Option<(String, Instant)>>,
+    prefer_hls_until: Mutex<Option<Instant>>,
 }
 
 impl Default for InnerTubeClient {
@@ -95,7 +107,30 @@ impl InnerTubeClient {
             http,
             stream_cache: Mutex::new(HashMap::new()),
             visitor_data: Mutex::new(None),
+            prefer_hls_until: Mutex::new(None),
         }
+    }
+
+    pub fn prefers_hls(&self) -> bool {
+        let mut guard = self
+            .prefer_hls_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match *guard {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn mark_file_streams_403(&self) {
+        *self
+            .prefer_hls_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + HLS_PREFER_DURATION);
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -464,10 +499,16 @@ impl InnerTubeClient {
                 return Ok(cached.clone());
             }
         }
+        self.resolve_stream_fresh(video_id).await
+    }
 
+    /// Resolves a fresh direct audio stream bypassing `stream_cache` (used when
+    /// a CDN URL returns HTTP 401/403/404/410 mid-stream or at start).
+    pub async fn resolve_stream_fresh(&self, video_id: &str) -> Result<YtmAudioStream, AppError> {
         let mut last_err = None;
         for client in [
             PlayerClient::VisionOs,
+            PlayerClient::IosProducer,
             PlayerClient::AndroidVr,
             PlayerClient::Ios,
             PlayerClient::WebRemix,
@@ -496,6 +537,81 @@ impl InnerTubeClient {
         Err(last_err.unwrap_or_else(|| {
             AppError::Extraction(format!("no playable stream found for {video_id}"))
         }))
+    }
+
+    /// Resolves AAC-LC HLS audio segments (`itag 234`) from the `VISIONOS`
+    /// player response. Bypasses YouTube's Nov 2026 experiment that returns
+    /// HTTP 403 past 1 MiB on progressive `VISIONOS` file URLs.
+    pub async fn resolve_hls_audio(&self, video_id: &str) -> Result<YtmHlsStream, AppError> {
+        let spec = PlayerClient::VisionOs.spec();
+        let resp = self.post_player(PlayerClient::VisionOs, video_id).await?;
+        let status = resp
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str);
+        if matches!(status, Some(s) if s != "OK") {
+            let reason = resp
+                .pointer("/playabilityStatus/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unplayable");
+            return Err(AppError::Extraction(format!(
+                "HLS player refused {video_id}: {reason}"
+            )));
+        }
+        let master_url = resp
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AppError::Extraction("no HLS manifest in visionOS player response".into())
+            })?;
+        let master = self
+            .http
+            .get(master_url)
+            .header("User-Agent", spec.user_agent)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| AppError::Extraction(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| AppError::Extraction(e.to_string()))?
+            .text()
+            .await
+            .map_err(|e| AppError::Extraction(e.to_string()))?;
+
+        let formats = resp
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let aac = formats.iter().find(|f| f["itag"].as_u64() == Some(140));
+        let track_id = aac.and_then(|f| f.pointer("/audioTrack/id").and_then(Value::as_str));
+        let media_url = hls_audio_playlist(&master, "234", track_id)
+            .or_else(|| hls_audio_playlist(&master, "233", track_id))
+            .ok_or_else(|| AppError::Extraction("no AAC audio in HLS manifest".into()))?;
+        let media = self
+            .http
+            .get(&media_url)
+            .header("User-Agent", spec.user_agent)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| AppError::Extraction(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| AppError::Extraction(e.to_string()))?
+            .text()
+            .await
+            .map_err(|e| AppError::Extraction(e.to_string()))?;
+        let (segments, listed_secs) = hls_segments(&media);
+        if segments.is_empty() {
+            return Err(AppError::Extraction("empty HLS audio playlist".into()));
+        }
+        let duration_ms = aac
+            .and_then(|f| f.get("approxDurationMs").and_then(parse_u64_field))
+            .unwrap_or((listed_secs * 1000.0) as u64);
+        Ok(YtmHlsStream {
+            segments,
+            user_agent: spec.user_agent.to_string(),
+            duration_ms,
+        })
     }
 
     pub async fn metadata(&self, video_id: &str) -> Result<YtTrack, AppError> {
@@ -1694,6 +1810,7 @@ pub fn playlist_map_from_albums(albums: &[YtmAlbum]) -> HashMap<String, YtmAlbum
 #[derive(Clone, Copy)]
 enum PlayerClient {
     VisionOs,
+    IosProducer,
     AndroidVr,
     Ios,
     WebRemix,
@@ -1714,7 +1831,7 @@ impl PlayerClient {
         match self {
             Self::VisionOs => PlayerClientSpec {
                 base_url: "https://www.youtube.com/youtubei/v1",
-                origin: None,
+                origin: Some("https://www.youtube.com"),
                 client_name: "VISIONOS",
                 client_name_id: "101",
                 client_version: "1.02",
@@ -1726,6 +1843,24 @@ impl PlayerClient {
                     "deviceModel": "RealityDevice17,1",
                     "osName": "visionOS",
                     "osVersion": "26.5.23O471",
+                    "hl": "en",
+                    "gl": "US"
+                }),
+            },
+            Self::IosProducer => PlayerClientSpec {
+                base_url: "https://www.youtube.com/youtubei/v1",
+                origin: Some("https://www.youtube.com"),
+                client_name: "IOS_PRODUCER",
+                client_name_id: "92",
+                client_version: "0.147.945",
+                user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                client_context: json!({
+                    "clientName": "IOS_PRODUCER",
+                    "clientVersion": "0.147.945",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
                     "hl": "en",
                     "gl": "US"
                 }),
@@ -1783,6 +1918,78 @@ impl PlayerClient {
             },
         }
     }
+}
+
+fn hls_audio_playlist(master: &str, group: &str, track: Option<&str>) -> Option<String> {
+    let group_tag = format!("GROUP-ID=\"{group}\"");
+    let renditions = || {
+        master.lines().filter(|l| {
+            l.starts_with("#EXT-X-MEDIA:")
+                && l.contains("TYPE=AUDIO")
+                && l.contains(&group_tag)
+                && l.contains("URI=\"")
+        })
+    };
+    let wanted = track.map(|t| format!("YT-EXT-AUDIO-CONTENT-ID=\"{t}\""));
+    let line = wanted
+        .and_then(|w| renditions().find(|l| l.contains(&w)))
+        .or_else(|| renditions().next())?;
+    let uri = &line[line.find("URI=\"")? + 5..];
+    Some(uri[..uri.find('"')?].to_owned())
+}
+
+fn hls_segments(media: &str) -> (Vec<(f64, String)>, f64) {
+    let mut out = Vec::new();
+    let mut at = 0.0;
+    let mut dur = 0.0;
+    for line in media.lines().map(str::trim) {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            dur = d
+                .split(',')
+                .next()
+                .and_then(|d| d.trim().parse().ok())
+                .unwrap_or(0.0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            out.push((at, line.to_owned()));
+            at += dur;
+            dur = 0.0;
+        }
+    }
+    (out, at)
+}
+
+/// YouTube names an alternate CDN cluster in `mn=<c1>,<c2>` and server number
+/// in `fvip=<n>` (query params or HLS path segments). Swapping to it avoids
+/// dead or rejecting edges without another `/player` round trip.
+pub(crate) fn second_host(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://")?.1;
+    let host = after_scheme.split(['/', '?', '#']).next()?;
+    if !host.ends_with(".googlevideo.com") {
+        return None;
+    }
+    let param = |name: &str| {
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+            .or_else(|| {
+                let mut parts = path.split('/');
+                parts.find(|p| *p == name)?;
+                parts.next()
+            })
+    };
+    let mn = param("mn")?.replace("%2C", ",").replace("%2c", ",");
+    let cluster = mn.split(',').nth(1)?;
+    let server = param("fvip")?;
+    let fits = |s: &str, ok: fn(char) -> bool| !s.is_empty() && s.chars().all(ok);
+    if !cluster.starts_with("sn-")
+        || !fits(cluster, |c| c.is_ascii_alphanumeric() || c == '-')
+        || !fits(server, |c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let next = format!("rr{server}---{cluster}.googlevideo.com");
+    (next != host).then(|| url.replacen(&format!("//{host}"), &format!("//{next}"), 1))
 }
 
 fn extract_visitor_data(raw: &str) -> Option<String> {
